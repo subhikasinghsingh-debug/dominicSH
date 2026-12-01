@@ -4,6 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     SCHOOL_COMMAND_ENV=production \
     HOST=0.0.0.0 \
+    COOKIE_SECURE=true \
     SCHOOL_COMMAND_DATABASE=/data/school_command.sqlite3
 
 WORKDIR /app

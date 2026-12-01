@@ -1,8 +1,8 @@
 # SCHOOL COMMAND demo
 
-A self-contained, local-first school administration demonstration. It uses Python's
-standard library and SQLite; no cloud account, dependency installation, or real
-school data is required.
+A self-contained, local-first school administration demonstration. It uses
+Python's standard library and SQLite; no cloud account, dependency installation,
+or real school data is required.
 
 ## Setup and run
 
@@ -315,3 +315,42 @@ confirmation should the candidate replace the active database file. The applicat
 does not provide an automatic restore/overwrite action. A backup is a complete
 SQLite snapshot, so restoring it preserves its real and demo records together;
 restoring an older snapshot also rolls back changes made after that snapshot.
+
+## Deploying on Render
+
+1. Create a Render **Web Service** from this repository and select **Docker** so
+   Render builds the existing `Dockerfile` at the repository root.
+2. Set the service's health check path to `/health`.
+3. Add a persistent disk mounted at `/data`. The SQLite database is stored at
+   `/data/school_command.sqlite3`; do not deploy without persistent storage.
+4. Configure these environment variables in the Render service settings:
+   - `SCHOOL_COMMAND_ENV=production`
+   - `SCHOOL_COMMAND_DATABASE=/data/school_command.sqlite3`
+   - `COOKIE_SECURE=true`
+   - `SCHOOL_COMMAND_DEMO_PASSWORD` to a unique secret of 12–128 characters,
+     entered using Render's secret environment-variable field.
+   The Docker image sets `HOST=0.0.0.0`; Render supplies `PORT`, which the app
+   reads at startup. Do not hard-code a port.
+5. Deploy and wait for `/health` to pass. Use the HTTPS service URL to open the
+   app and sign in with the demo usernames and the configured demo password.
+
+The app initializes and seeds the database only when it is empty; it does not
+reset an existing database on deploy or restart. Keep the disk attached when
+replacing or redeploying the service. To update demo credentials later, use the
+documented `set-demo-password` command; it creates and validates a backup first.
+The deployment uses normal username/password sign-in and the existing demo
+password recovery command. Demo credentials are not printed in production logs.
+
+## Installing the PWA
+
+SCHOOL COMMAND can be installed from its HTTPS Render URL on supported Android
+and desktop browsers. In Chrome on Android, use the browser menu and choose
+**Install app** or **Add to Home screen**. In desktop Chrome or Edge, use the
+install icon in the address bar or the browser's **Install SCHOOL COMMAND** menu
+action. The installed app opens in standalone display mode.
+
+The service worker caches only the offline notice and public static branding
+assets. It does not cache pages, account data, or authenticated API responses.
+When an update is available, the app offers a reload action. The offline page
+explains that internet access is required: the Python backend and school modules
+do not work offline.

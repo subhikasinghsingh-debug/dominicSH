@@ -9,6 +9,7 @@ services:
       SCHOOL_COMMAND_ENV: "production"
       SCHOOL_COMMAND_DATABASE: "/data/school_command.sqlite3"
       SCHOOL_COMMAND_DEMO_PASSWORD_FILE: "/run/secrets/demo_password"
+      COOKIE_SECURE: "${COOKIE_SECURE:-true}"
     secrets:
       - demo_password
     volumes:

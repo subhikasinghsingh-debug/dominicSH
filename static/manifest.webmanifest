@@ -1,7 +1,7 @@
 {
   "id": "/",
   "name": "SCHOOL COMMAND",
-  "short_name": "School Command",
+  "short_name": "SCHOOL COMMAND",
   "description": "School management system",
   "start_url": "/",
   "scope": "/",
@@ -14,13 +14,13 @@
       "src": "/static/icons/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any"
+      "purpose": "any maskable"
     },
     {
       "src": "/static/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any"
+      "purpose": "any maskable"
     }
   ]
 }
