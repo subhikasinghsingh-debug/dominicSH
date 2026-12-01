@@ -13,6 +13,7 @@ from pathlib import Path
 ACADEMIC_SESSION = "2026-27"
 PASSWORD_ITERATIONS = 310_000
 SCHEMA_VERSION = 1
+GRADE_THRESHOLDS = ((90, "A+"), (80, "B"), (70, "C"), (60, "D"))
 DEMO_DATA_TABLES = (
     "employees", "buses", "class_sections", "students", "teacher_assignments",
     "attendance", "fees", "fee_payments", "fee_adjustments", "classrooms", "smart_boards",
@@ -390,6 +391,44 @@ def _password_record(password: str) -> tuple[str, str, int]:
     return salt.hex(), digest.hex(), PASSWORD_ITERATIONS
 
 
+def configured_demo_password() -> str | None:
+    secret_file = os.environ.get("SCHOOL_COMMAND_DEMO_PASSWORD_FILE")
+    if secret_file:
+        try:
+            password = Path(secret_file).read_text(encoding="utf-8").rstrip("\r\n")
+        except OSError as error:
+            raise ValueError(
+                "The configured demo password secret file could not be read."
+            ) from error
+    else:
+        password = os.environ.get("SCHOOL_COMMAND_DEMO_PASSWORD", "")
+    if not password:
+        return None
+    if not 12 <= len(password) <= 128:
+        raise ValueError(
+            "The configured demo password must be between 12 and 128 characters."
+        )
+    return password
+
+
+def set_demo_password(db: sqlite3.Connection, password: str) -> int:
+    if not 12 <= len(password) <= 128:
+        raise ValueError("The demo password must be between 12 and 128 characters.")
+    users = db.execute(
+        "SELECT user_id FROM demo_users WHERE is_demo=1"
+    ).fetchall()
+    if not users:
+        raise ValueError("No demo accounts exist in this database.")
+    for user in users:
+        salt, password_hash, iterations = _password_record(password)
+        db.execute(
+            "UPDATE demo_users SET password_salt=?,password_hash=?,"
+            "password_iterations=? WHERE user_id=?",
+            (salt, password_hash, iterations, user["user_id"]),
+        )
+    return len(users)
+
+
 def _ensure_access_schema(db: sqlite3.Connection) -> None:
     announcement_reads_sql = db.execute(
         "SELECT sql FROM sqlite_master "
@@ -445,6 +484,7 @@ def _ensure_access_schema(db: sqlite3.Connection) -> None:
 def _provision_demo_users(
     db: sqlite3.Connection, credential_output: list[dict[str, str]]
 ) -> None:
+    configured_password = configured_demo_password()
     user_specs = [
         ("director", "director.demo@schoolcommand.local", "Director", None, None),
         ("principal", "principal.demo@schoolcommand.local", "Principal", None, None),
@@ -453,19 +493,33 @@ def _provision_demo_users(
         ("parent", "parent.demo@schoolcommand.local", "Parent", "demo-student-0001", None),
         ("technical", "technical.demo@schoolcommand.local", "Technical Team", None, "demo-staff-001"),
     ]
+    existing_user_ids = {
+        row["user_id"]
+        for row in db.execute(
+            "SELECT user_id FROM demo_users WHERE is_demo=1"
+        )
+    }
+    if (
+        configured_password is None
+        and os.environ.get("SCHOOL_COMMAND_ENV", "development").lower() == "production"
+        and any(f"demo-user-{spec[0]}" not in existing_user_ids for spec in user_specs)
+    ):
+        raise ValueError(
+            "Set SCHOOL_COMMAND_DEMO_PASSWORD or "
+            "SCHOOL_COMMAND_DEMO_PASSWORD_FILE before first production setup."
+        )
     for user_id, email, role, student_id, employee_id in user_specs:
         stable_user_id = f"demo-user-{user_id}"
-        existing = db.execute(
-            "SELECT user_id FROM demo_users WHERE user_id=? AND is_demo=1",
-            (stable_user_id,),
-        ).fetchone()
-        if existing:
+        if stable_user_id in existing_user_ids:
             db.execute(
                 "UPDATE demo_users SET role=?,student_id=?,employee_id=? WHERE user_id=?",
                 (role, student_id, employee_id, stable_user_id),
             )
         else:
-            password = secrets.token_urlsafe(15)
+            if configured_password is None:
+                password = secrets.token_urlsafe(15)
+            else:
+                password = configured_password
             salt, password_hash, iterations = _password_record(password)
             db.execute(
                 "INSERT INTO demo_users "
@@ -513,9 +567,14 @@ def _subjects_for(class_index: int) -> list[str]:
     return ["English", "Physics", "Chemistry", "Biology", "Mathematics"]
 
 
-def _grade(marks: int, maximum: int) -> str:
+def grade_for_marks(marks: int, maximum: int) -> str:
+    if maximum <= 0:
+        raise ValueError("Maximum marks must be greater than zero.")
     percent = marks * 100 / maximum
-    return "A+" if percent >= 90 else "A" if percent >= 80 else "B" if percent >= 70 else "C" if percent >= 60 else "D"
+    return next(
+        (grade for threshold, grade in GRADE_THRESHOLDS if percent >= threshold),
+        "E",
+    )
 
 
 def seed_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[str, str]]:
@@ -788,7 +847,7 @@ def seed_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[st
                     marks = max(28, min(99, 52 + ((serial * 7 + subject_idx * 11 + exam_number * 3) % 46) + adjustment))
                     exam_rows.append((
                         f"demo-exam-record-{exam_number:05}", exam_name, subject,
-                        section_id, student_id, marks, 100, _grade(marks, 100),
+                        section_id, student_id, marks, 100, grade_for_marks(marks, 100),
                         ACADEMIC_SESSION, demo_flag,
                     ))
         db.executemany(

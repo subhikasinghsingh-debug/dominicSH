@@ -1,0 +1,29 @@
+services:
+  school-command:
+    build: .
+    ports:
+      - "${PORT:-8000}:${PORT:-8000}"
+    environment:
+      PORT: "${PORT:-8000}"
+      HOST: "0.0.0.0"
+      SCHOOL_COMMAND_ENV: "production"
+      SCHOOL_COMMAND_DATABASE: "/data/school_command.sqlite3"
+      SCHOOL_COMMAND_DEMO_PASSWORD_FILE: "/run/secrets/demo_password"
+    secrets:
+      - demo_password
+    volumes:
+      - school-command-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request,os; urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/health',timeout=3)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  school-command-data:
+
+secrets:
+  demo_password:
+    environment: SCHOOL_COMMAND_DEMO_PASSWORD

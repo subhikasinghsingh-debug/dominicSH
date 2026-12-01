@@ -11,3 +11,5 @@ test-output.txt
 test-results.txt
 =
 .vscode/
+.env
+.env.*

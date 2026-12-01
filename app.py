@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
 import html
+import json
 import math
 import mimetypes
 import os
@@ -30,8 +31,11 @@ from demo_data import (
     CLASS_NAMES,
     PASSWORD_ITERATIONS,
     connect,
+    configured_demo_password,
+    grade_for_marks,
     reset_demo,
     school_days,
+    set_demo_password,
     seed_demo,
 )
 
@@ -101,6 +105,12 @@ ANNOUNCEMENT_AUDIENCES = {
 
 def can_access_module(user: sqlite3.Row, module: str) -> bool:
     return module in ROLE_MODULES.get(user["role"], set())
+
+
+def secure_cookie_suffix(connection: object) -> str:
+    tls_connection = isinstance(connection, ssl.SSLSocket)
+    secure_environment = os.environ.get("COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
+    return "; Secure" if tls_connection or secure_environment else ""
 
 
 def student_scope(
@@ -385,7 +395,7 @@ def startup(database: Path) -> None:
             print(f"  {item['role']}: {item['email']} / {item['password']}")
         print()
     elif credentials:
-        print("Demo users were provisioned. Set up authorized credentials before login.")
+        print("Demo users were provisioned. Login uses the configured demo password.")
     else:
         print("SCHOOL COMMAND demo database already exists; no duplicate data was added.")
 
@@ -1855,11 +1865,32 @@ def attendance_page(
     if requested_section:
         overview_query += " AND c.section_id=?"
         overview_params += (selected_section_id,)
-    overview_rows = db.execute(
+    grouped_overview = (
         overview_query +
         " GROUP BY a.attendance_date,c.section_id "
-        "ORDER BY a.attendance_date DESC,c.class_name,c.section_name LIMIT 30",
+        "ORDER BY a.attendance_date DESC,c.class_name,c.section_name"
+    )
+    try:
+        page_size = int(params.get("page_size", ["25"])[0])
+        if page_size not in (25, 50, 100):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Choose a valid rows-per-page size.")
+    try:
+        current_page = int(params.get("p", ["1"])[0])
+        if current_page < 1:
+            raise ValueError
+    except ValueError:
+        raise ValueError("Choose a valid page number.")
+    total_overview_rows = db.execute(
+        "SELECT COUNT(*) FROM (" + grouped_overview + ")",
         overview_params,
+    ).fetchone()[0]
+    page_count = max(1, (total_overview_rows + page_size - 1) // page_size)
+    current_page = min(current_page, page_count)
+    overview_rows = db.execute(
+        grouped_overview + " LIMIT ? OFFSET ?",
+        (*overview_params, page_size, (current_page - 1) * page_size),
     ).fetchall()
     overview_table = render_table(
         ["Date", "Class", "Section", "Present", "Absent", "Late", "Attendance"],
@@ -1871,6 +1902,9 @@ def attendance_page(
             )
             for row in overview_rows
         ],
+    )
+    overview_pagination = pagination_controls(
+        "attendance", params, current_page, page_size, total_overview_rows,
     )
 
     absent_date = params.get("absent_date", [attendance_date])[0].strip()
@@ -2039,7 +2073,8 @@ def attendance_page(
         'absent students and student history.</p></div></div>' +
         notice + selection_form + cards + roster_panel +
         '<section class="panel" style="margin-top:18px"><h2>Date-wise attendance overview</h2>' +
-        overview_table + "</section>" + update_panel + absent_controls + history_panel + "</main>"
+        overview_table + overview_pagination + "</section>" + update_panel +
+        absent_controls + history_panel + "</main>"
     )
 
 
@@ -2826,12 +2861,10 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
         "reports": (
             "Student report cards", "Report-card summaries are calculated from each student's examination records.",
             """SELECT s.full_name,s.admission_number,c.class_name,c.section_name,
-            e.academic_session,COUNT(e.exam_id),
-            ROUND(100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks),1),
-            CASE WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=90 THEN 'A+'
-                 WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=80 THEN 'A'
-                 WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=70 THEN 'B'
-                 WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=60 THEN 'C' ELSE 'D' END
+            e.academic_session,COUNT(e.exam_id) AS subject_records,
+            ROUND(100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks),1) AS average_score,
+            SUM(e.marks_obtained) AS total_marks,
+            SUM(e.maximum_marks) AS total_maximum_marks
             FROM students s JOIN examinations e ON e.student_id=s.student_id
             JOIN class_sections c ON c.section_id=e.section_id
             WHERE 1=1 GROUP BY s.student_id,e.academic_session,e.section_id
@@ -3290,6 +3323,27 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
                 for row in fetched_rows
             ) + "</div></section>"
         ) if fetched_rows else ""
+    elif page == "academics":
+        rows = [
+            (
+                row["full_name"], row["class_name"], row["section_name"],
+                row["examination_name"], row["subject"], row["marks_obtained"],
+                row["maximum_marks"],
+                grade_for_marks(row["marks_obtained"], row["maximum_marks"]),
+                row["academic_session"],
+            )
+            for row in fetched_rows
+        ]
+    elif page == "reports":
+        rows = [
+            (
+                row["full_name"], row["admission_number"], row["class_name"],
+                row["section_name"], row["academic_session"], row["subject_records"],
+                row["average_score"],
+                grade_for_marks(row["total_marks"], row["total_maximum_marks"]),
+            )
+            for row in fetched_rows
+        ]
     else:
         rows = [tuple(row) for row in fetched_rows]
     table = (
@@ -3816,6 +3870,15 @@ def student_profile(db: sqlite3.Connection, student_id: str, user: sqlite3.Row) 
         " ORDER BY e.examination_name,e.subject",
         (student_id, *academic_params),
     ).fetchall()
+    academic_rows = [
+        (
+            record["examination_name"], record["subject"],
+            record["marks_obtained"], record["maximum_marks"],
+            grade_for_marks(record["marks_obtained"], record["maximum_marks"]),
+            record["academic_session"],
+        )
+        for record in academics
+    ]
     fees = db.execute(
         "SELECT fee_id,academic_session,fee_category,annual_total,"
         "paid_amount,pending_amount,due_date,payment_status,is_demo "
@@ -3921,7 +3984,7 @@ def student_profile(db: sqlite3.Connection, student_id: str, user: sqlite3.Row) 
             '<h3 style="margin-top:18px">Previous academic information</h3>' +
             _table(
                 ["Examination", "Subject", "Marks", "Out of", "Grade", "Session"],
-                [tuple(record)[:6] for record in academics],
+                academic_rows,
                 [bool(record["is_demo"]) for record in academics],
             ) + '</section>'
         )
@@ -4007,6 +4070,16 @@ class SchoolHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt: str, *args: object) -> None:
         sys.stderr.write(f"[school-command] {self.address_string()} {fmt % args}\n")
+
+    def send_json(self, payload: dict[str, object], status: int = 200) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
 
     def send_csv(self, filename: str, headers: list[str], rows: list[tuple]) -> None:
         buffer = StringIO(newline="")
@@ -4094,8 +4167,42 @@ class SchoolHandler(BaseHTTPRequestHandler):
                 (digest, datetime.now(timezone.utc).isoformat()),
             ).fetchone()
 
+    def do_HEAD(self) -> None:
+        if urlparse(self.path).path != "/health":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        try:
+            with database_connection(self.database) as db:
+                db.execute("SELECT 1").fetchone()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        except sqlite3.Error:
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
     def do_GET(self) -> None:
         path = urlparse(self.path)
+        if path.path == "/health":
+            try:
+                with database_connection(self.database) as db:
+                    db.execute("SELECT 1").fetchone()
+                self.send_json({
+                    "status": "ok",
+                    "database": "connected",
+                    "environment": os.environ.get("SCHOOL_COMMAND_ENV", "development"),
+                })
+            except sqlite3.Error:
+                self.log_error("Health check database failure")
+                self.send_json({
+                    "status": "unhealthy",
+                    "database": "unavailable",
+                }, 503)
+            return
         if path.path.startswith("/static/"):
             self.send_static(path.path)
             return
@@ -4214,12 +4321,10 @@ class SchoolHandler(BaseHTTPRequestHandler):
                     scope, params = student_scope(user, "s", "c")
                     rows = db.execute(
                         "SELECT s.full_name,s.admission_number,c.class_name,c.section_name,"
-                        "e.academic_session,COUNT(e.exam_id),"
-                        "ROUND(100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks),1),"
-                        "CASE WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=90 THEN 'A+' "
-                        "WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=80 THEN 'A' "
-                        "WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=70 THEN 'B' "
-                        "WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=60 THEN 'C' ELSE 'D' END "
+                        "e.academic_session,COUNT(e.exam_id) AS subject_records,"
+                        "ROUND(100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks),1) AS average_score,"
+                        "SUM(e.marks_obtained) AS total_marks,"
+                        "SUM(e.maximum_marks) AS total_maximum_marks "
                         "FROM students s JOIN examinations e ON e.student_id=s.student_id "
                         "JOIN class_sections c ON c.section_id=e.section_id "
                         "WHERE " + scope +
@@ -4231,7 +4336,16 @@ class SchoolHandler(BaseHTTPRequestHandler):
                     "student-report-cards.csv",
                     ["Student", "Admission no.", "Class", "Section", "Academic session",
                      "Subject records", "Average score", "Overall grade"],
-                    [tuple(row) for row in rows],
+                    [
+                        (
+                            row["full_name"], row["admission_number"],
+                            row["class_name"], row["section_name"],
+                            row["academic_session"], row["subject_records"],
+                            row["average_score"],
+                            grade_for_marks(row["total_marks"], row["total_maximum_marks"]),
+                        )
+                        for row in rows
+                    ],
                 )
                 return
             if not can_access_module(user, "payments"):
@@ -4334,7 +4448,7 @@ class SchoolHandler(BaseHTTPRequestHandler):
                 self.redirect("/")
                 return
             login_csrf = secrets.token_urlsafe(24)
-            secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+            secure_cookie = secure_cookie_suffix(self.connection)
             self.send_html(
                 _page_start("Sign in", "login") +
                 _login_content(csrf_token=login_csrf) + _page_end(),
@@ -4345,11 +4459,8 @@ class SchoolHandler(BaseHTTPRequestHandler):
                 )],
             )
             return
-        if path.path not in ("/", "/health"):
+        if path.path != "/":
             self.send_html(_page_start("Not found", "", self.user()) + "<main><h1>Page not found</h1></main>" + _page_end(), 404)
-            return
-        if path.path == "/health":
-            self.send_html(_page_start("Health", "", self.user()) + "<main><h1>Demo app is running</h1></main>" + _page_end())
             return
         user = self.user()
         if not user:
@@ -4499,7 +4610,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
             retry_after = login_throttle(address, username)
             if retry_after:
                 next_csrf = secrets.token_urlsafe(24)
-                secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+                secure_cookie = secure_cookie_suffix(self.connection)
                 self.send_html(
                     _page_start("Sign in temporarily limited", "login") +
                     _login_content(show_error=True, csrf_token=next_csrf) +
@@ -4528,7 +4639,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                 if user and verify_password(password, user):
                     token = secrets.token_urlsafe(32)
                     csrf = secrets.token_urlsafe(24)
-                    secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+                    secure_cookie = secure_cookie_suffix(self.connection)
                     db.execute(
                         "INSERT INTO app_sessions VALUES (?,?,?,?)",
                         (hashlib.sha256(token.encode()).hexdigest(), user["user_id"], csrf,
@@ -4549,7 +4660,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                 return
             record_login_failure(address, username)
             next_csrf = secrets.token_urlsafe(24)
-            secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+            secure_cookie = secure_cookie_suffix(self.connection)
             self.send_html(
                 _page_start("Sign in", "login") +
                 _login_content(show_error=True, csrf_token=next_csrf) +
@@ -4703,7 +4814,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                 digest = hashlib.sha256(morsel.value.encode()).hexdigest()
                 with database_connection(self.database) as db:
                     db.execute("DELETE FROM app_sessions WHERE session_hash=?", (digest,))
-            secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+            secure_cookie = secure_cookie_suffix(self.connection)
             self.redirect("/login", [(
                 "Set-Cookie",
                 f"school_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_cookie}",
@@ -4944,8 +5055,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         409,
                     )
                     return
-                percentage = marks * 100 / maximum_marks
-                grade = "A+" if percentage >= 90 else "A" if percentage >= 80 else "B" if percentage >= 70 else "C" if percentage >= 60 else "D"
+                grade = grade_for_marks(marks, maximum_marks)
                 exam_id = "exam-" + secrets.token_hex(12)
                 try:
                     db.execute(
@@ -5043,8 +5153,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                             409,
                         )
                         return
-                percentage = marks * 100 / maximum_marks
-                grade = "A+" if percentage >= 90 else "A" if percentage >= 80 else "B" if percentage >= 70 else "C" if percentage >= 60 else "D"
+                grade = grade_for_marks(marks, maximum_marks)
                 try:
                     result = db.execute(
                         "UPDATE examinations AS e SET examination_name=?,subject=?,"
@@ -6234,18 +6343,52 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run SCHOOL COMMAND with fictional local demo data.")
     parser.add_argument(
         "command", nargs="?",
-        choices=("serve", "setup", "verify", "backup", "validate-backup"),
+        choices=(
+            "serve", "setup", "verify", "backup", "validate-backup",
+            "set-demo-password",
+        ),
         default="serve",
     )
-    parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
+    parser.add_argument(
+        "--database",
+        type=Path,
+        default=Path(os.environ.get("SCHOOL_COMMAND_DATABASE", os.environ.get("DATABASE_PATH", str(DEFAULT_DATABASE)))),
+    )
     default_host = (
         "0.0.0.0"
         if os.environ.get("CODESPACES", "").lower() == "true"
         else "127.0.0.1"
     )
-    parser.add_argument("--host", default=default_host)
-    parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument("--host", default=os.environ.get("HOST", default_host))
+    try:
+        default_port = int(os.environ.get("PORT", "8000"))
+    except ValueError:
+        print("PORT must be an integer.", file=sys.stderr)
+        return 2
+    parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
+
+    if args.command == "set-demo-password":
+        try:
+            password = configured_demo_password()
+            if password is None:
+                raise ValueError(
+                    "Set SCHOOL_COMMAND_DEMO_PASSWORD or "
+                    "SCHOOL_COMMAND_DEMO_PASSWORD_FILE to the new password."
+                )
+            if not args.database.is_file():
+                raise FileNotFoundError("The active database does not exist.")
+            backup_path = create_database_backup(args.database)
+            with database_connection(args.database) as db:
+                account_count = set_demo_password(db, password)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            print(f"Demo password update failed: {error}", file=sys.stderr)
+            return 1
+        print(
+            f"Updated {account_count} demo account passwords. "
+            f"Validated rollback backup: {backup_path}"
+        )
+        return 0
 
     if args.command == "backup":
         try:

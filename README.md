@@ -38,13 +38,150 @@ Outside Codespaces, open <http://127.0.0.1:8000>. In Codespaces, use the forward
 port URL shown in the **Ports** tab. Sign in using the configured username and
 password for any Director, Principal, Class Teacher, Subject Teacher, Parent, or
 Technical Team account. `SCHOOL_COMMAND_ENV=production` suppresses
-credential display; this standalone demo is intended for local development and does
-not implement production identity management or internet-facing deployment.
+credential display. Set `SCHOOL_COMMAND_DEMO_PASSWORD` to a unique password of at
+least 12 characters before first production startup. This standalone demo does not
+implement production identity management and should not be used as a system of record
+for real student or payment data.
 
 The server also initializes and seeds the database on first startup if the database
 is empty. It does not reseed on ordinary restarts. The dashboard and module pages
 query SQLite records rather than hardcoding statistics. All pages show a DEMO MODE
 banner, demo rows are marked as demo, and bus coordinates are labeled simulated.
+
+## Container deployment
+
+The application is designed to run in an OCI-compatible container. It uses only the
+Python standard library, binds to `0.0.0.0`, reads `PORT` (default `8000`), and serves
+`GET /health` for platform health checks.
+
+```sh
+docker compose up --build -d
+curl http://127.0.0.1:8000/health
+```
+
+Use Docker Compose 2.26 or later for its environment-backed secret support. Supply
+`SCHOOL_COMMAND_DEMO_PASSWORD` to the Compose process through your deployment secret
+manager (do not put it in a command-line argument or commit it to a file). Compose
+mounts it as `/run/secrets/demo_password`; the application also accepts
+`SCHOOL_COMMAND_DEMO_PASSWORD_FILE` for other secret-file mounts, or
+`SCHOOL_COMMAND_DEMO_PASSWORD` directly when a platform has no secret-file support.
+The password must be 12–128 characters. On a fresh production database the app
+refuses to create accounts without a valid configured password. It never writes the
+password to production logs.
+
+For an interactive deployment shell, enter the secret without echoing it and keep it
+only in the current shell environment:
+
+```sh
+read -rsp 'Demo password: ' SCHOOL_COMMAND_DEMO_PASSWORD
+export SCHOOL_COMMAND_DEMO_PASSWORD
+docker compose up --build -d
+unset SCHOOL_COMMAND_DEMO_PASSWORD
+```
+
+Set these other environment variables on the platform:
+
+- `SCHOOL_COMMAND_ENV=production`
+- `SCHOOL_COMMAND_DATABASE=/data/school_command.sqlite3`
+- `PORT=<the platform-assigned port>`
+- `COOKIE_SECURE=true` when TLS terminates at a reverse proxy
+
+Mount a persistent volume at `/data`. The included Docker Compose volume demonstrates
+the required persistence. Do not mount an ephemeral filesystem or `/tmp` for the SQLite
+database. The six demo account usernames are `director.demo@schoolcommand.local`,
+`principal.demo@schoolcommand.local`, `teacher.demo@schoolcommand.local`,
+`subject.demo@schoolcommand.local`, `parent.demo@schoolcommand.local`, and
+`technical.demo@schoolcommand.local`; a fresh production database uses the configured
+demo password for these accounts. Passwords are stored only as salted hashes and
+cannot be retrieved from the database. Once signed in, a Director or Principal can
+set per-account credentials from **Configure account credentials**. To recover access
+when no demo password is known, set a new deployment secret and run:
+
+```sh
+docker compose run --rm --no-deps school-command python app.py set-demo-password
+```
+
+This explicitly updates all demo accounts and creates a validated rollback backup
+first; it does not reseed or reset student data. Providers with persistent volumes may
+use the Dockerfile directly and mount their secret at a protected file path.
+
+### Migrating an existing SQLite database
+
+The Compose service never deletes or replaces the database. Its named volume persists
+through container recreation and `docker compose down` (do not use `down -v` when you
+need to keep the volume). Before migrating, create and validate a backup, then stop
+the old app:
+
+```sh
+python app.py backup --database ./data/school_command.sqlite3
+BACKUP_FILE='REPLACE_WITH_GENERATED_FILENAME.sqlite3'
+python app.py validate-backup --database "./data/backups/$BACKUP_FILE"
+docker compose down
+```
+
+With the source database server stopped and the deployment secret available to Compose,
+copy the chosen validated backup into the still-empty Compose volume. The command
+checks that the destination file does not exist, so it will not overwrite a database:
+
+```sh
+BACKUP_FILE='REPLACE_WITH_GENERATED_FILENAME.sqlite3'
+docker compose run --rm --no-deps \
+  -v "$PWD/data/backups:/migration:ro" \
+  -e BACKUP_FILE="$BACKUP_FILE" \
+  --entrypoint sh school-command -c \
+  'set -eu; test -f "/migration/$BACKUP_FILE"; test ! -e /data/school_command.sqlite3; cp "/migration/$BACKUP_FILE" /data/school_command.sqlite3; chmod 600 /data/school_command.sqlite3'
+docker compose up --build -d
+curl --fail http://127.0.0.1:8000/health
+```
+
+Replace `REPLACE_WITH_GENERATED_FILENAME.sqlite3` with the validated backup’s filename.
+If the destination already exists, stop and inspect it rather than deleting or replacing it. The startup
+migration makes its own validated pre-upgrade backup. Verify preserved student, staff,
+fee, and attendance records in the application before retiring the source copy.
+
+### Backup and restore
+
+Create a consistent SQLite online backup in the persistent volume and validate it:
+
+```sh
+docker compose exec school-command \
+  python app.py backup --database /data/school_command.sqlite3
+docker compose exec school-command \
+  python app.py validate-backup --database /data/backups/<backup-file>.sqlite3
+```
+
+To restore, stop the container, download/export the selected backup outside the running
+database, and retain an additional copy of the active database. Validate the selected
+backup with `python app.py validate-backup`. Copy it to a new candidate filename in
+`/data`, validate that candidate, then only after operator confirmation move the active
+database aside and move the candidate into place. For a backup already in the persistent
+volume, the following performs those steps while the app is stopped and checks that
+neither the candidate nor the prior-database filename already exists:
+
+```sh
+BACKUP_FILE='REPLACE_WITH_GENERATED_FILENAME.sqlite3'
+docker compose stop school-command
+docker compose run --rm --no-deps \
+  -e BACKUP_FILE="$BACKUP_FILE" \
+  --entrypoint sh school-command -c \
+  'set -eu
+   test -f "/data/backups/$BACKUP_FILE"
+   test ! -e /data/school_command.sqlite3.candidate
+   python app.py backup --database /data/school_command.sqlite3
+   cp "/data/backups/$BACKUP_FILE" /data/school_command.sqlite3.candidate
+   python app.py validate-backup --database /data/school_command.sqlite3.candidate
+   PREVIOUS="/data/school_command.sqlite3.previous-$(date -u +%Y%m%dT%H%M%SZ)"
+   test ! -e "$PREVIOUS"
+   mv /data/school_command.sqlite3 "$PREVIOUS"
+   mv /data/school_command.sqlite3.candidate /data/school_command.sqlite3'
+docker compose up -d
+curl --fail http://127.0.0.1:8000/health
+```
+
+Replace the placeholder with the selected backup filename. Review and retain the new
+`*.previous-*` file and generated rollback backup until `/health` and student, staff,
+fee, and attendance records are verified. Never restore over a running SQLite database
+or use `docker compose down -v` as a database reset.
 
 ## Demo coverage
 

@@ -1,10 +1,23 @@
+import contextlib
+import io
+import os
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import app
 from demo_data import connect, reset_demo, seed_demo
-from app import backup_files, ensure_database, validate_database_backup, verify_database
+from app import (
+    backup_files,
+    ensure_database,
+    startup,
+    validate_database_backup,
+    verify_database,
+    verify_password,
+)
 
 
 class DemoDataTests(unittest.TestCase):
@@ -55,6 +68,135 @@ class DemoDataTests(unittest.TestCase):
                 "SELECT SUM(amount) FROM fee_payments WHERE is_demo=1"
             ).fetchone()[0],
         )
+
+    def test_existing_database_records_survive_startup(self):
+        student_id = "demo-student-0001"
+        employee_id = "demo-teacher-001"
+        fee_id = self.db.execute(
+            "SELECT fee_id FROM fees WHERE student_id=?", (student_id,)
+        ).fetchone()[0]
+        attendance_id = self.db.execute(
+            "SELECT attendance_id FROM attendance WHERE student_id=? "
+            "ORDER BY attendance_date LIMIT 1",
+            (student_id,),
+        ).fetchone()[0]
+        self.db.execute(
+            "UPDATE students SET full_name='Persistent Demo Student' WHERE student_id=?",
+            (student_id,),
+        )
+        self.db.execute(
+            "UPDATE employees SET name='Persistent Demo Staff' WHERE employee_id=?",
+            (employee_id,),
+        )
+        self.db.execute(
+            "UPDATE fees SET fee_category='Persistent fee category' WHERE fee_id=?",
+            (fee_id,),
+        )
+        self.db.execute(
+            "UPDATE attendance SET status='Leave' WHERE attendance_id=?",
+            (attendance_id,),
+        )
+        self.db.commit()
+
+        ensure_database(self.database)
+        ensure_database(self.database)
+
+        self.assertEqual(
+            self.db.execute(
+                "SELECT full_name FROM students WHERE student_id=?", (student_id,)
+            ).fetchone()[0],
+            "Persistent Demo Student",
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT name FROM employees WHERE employee_id=?", (employee_id,)
+            ).fetchone()[0],
+            "Persistent Demo Staff",
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT fee_category FROM fees WHERE fee_id=?", (fee_id,)
+            ).fetchone()[0],
+            "Persistent fee category",
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT status FROM attendance WHERE attendance_id=?",
+                (attendance_id,),
+            ).fetchone()[0],
+            "Leave",
+        )
+
+    def test_production_initialization_uses_secret_file_without_logging_it(self):
+        database = Path(self.temp_dir.name) / "production.sqlite3"
+        secret_file = Path(self.temp_dir.name) / "demo-password"
+        password = "production-demo-password-2026"
+        secret_file.write_text(password + "\n", encoding="utf-8")
+        secret_file.chmod(0o600)
+        output = io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "SCHOOL_COMMAND_ENV": "production",
+                    "SCHOOL_COMMAND_DEMO_PASSWORD_FILE": str(secret_file),
+                },
+                clear=True,
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            startup(database)
+
+        self.assertNotIn(password, output.getvalue())
+        self.assertIn("configured demo password", output.getvalue())
+        db = connect(database)
+        try:
+            users = db.execute(
+                "SELECT password_salt,password_hash,password_iterations "
+                "FROM demo_users WHERE is_demo=1"
+            ).fetchall()
+            self.assertEqual(len(users), 6)
+            self.assertTrue(all(verify_password(password, user) for user in users))
+        finally:
+            db.close()
+
+    def test_production_initialization_requires_a_configured_password(self):
+        database = Path(self.temp_dir.name) / "unconfigured-production.sqlite3"
+        with patch.dict(os.environ, {"SCHOOL_COMMAND_ENV": "production"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "before first production setup"):
+                ensure_database(database)
+        db = connect(database)
+        try:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM demo_users").fetchone()[0], 0,
+            )
+        finally:
+            db.close()
+
+    def test_password_rotation_uses_secret_and_creates_backup_without_logging_it(self):
+        password = "rotated-demo-password-2026"
+        output = io.StringIO()
+        with (
+            patch.dict(
+                os.environ, {"SCHOOL_COMMAND_DEMO_PASSWORD": password}, clear=True,
+            ),
+            patch.object(
+                sys, "argv",
+                ["app.py", "set-demo-password", "--database", str(self.database)],
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(app.main(), 0)
+
+        self.assertNotIn(password, output.getvalue())
+        self.assertIn("Validated rollback backup", output.getvalue())
+        users = self.db.execute(
+            "SELECT password_salt,password_hash,password_iterations "
+            "FROM demo_users WHERE is_demo=1"
+        ).fetchall()
+        self.assertEqual(len(users), 6)
+        self.assertTrue(all(verify_password(password, user) for user in users))
+        self.assertEqual(len(backup_files(self.database)), 1)
 
     def test_demo_records_have_unique_identifiers_and_full_fee_coverage(self):
         for table, field in (

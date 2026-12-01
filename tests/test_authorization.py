@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import os
 import re
 import secrets
@@ -105,6 +106,15 @@ class AuthorizationTests(unittest.TestCase):
             return response.status, response.read().decode()
         except HTTPError as error:
             return error.code, error.read().decode()
+
+    def test_health_endpoint_reports_database_connection_without_login(self):
+        response = build_opener(ProxyHandler({})).open(
+            self.base_url + "/health", timeout=10,
+        )
+        self.assertEqual(response.status, 200)
+        payload = json.loads(response.read())
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["database"], "connected")
 
     def db_value(self, query, parameters=()):
         db = connect(self.database)
@@ -2089,7 +2099,7 @@ class AuthorizationTests(unittest.TestCase):
             "SELECT marks_obtained || ':' || grade FROM examinations "
             "WHERE examination_name='Sprint 4 Test'"
         )
-        self.assertEqual(exam, "82:A")
+        self.assertEqual(exam, "82:B")
         status, _ = self.request("Director", "/academics/add", {
             "student_id": "demo-student-0001",
             "examination_name": "Sprint 4 Test",
@@ -2115,7 +2125,7 @@ class AuthorizationTests(unittest.TestCase):
                 "FROM examinations WHERE exam_id=?",
                 (exam_id,),
             ),
-            "Sprint 4 Updated:89:A",
+            "Sprint 4 Updated:89:B",
         )
         self.assertEqual(
             self.request("Parent", "/academics/delete", {"exam_id": exam_id})[0],
@@ -2217,6 +2227,43 @@ class AuthorizationTests(unittest.TestCase):
             db.execute(
                 "DELETE FROM examinations WHERE exam_id IN "
                 "('weighted-result-1','weighted-result-2')"
+            )
+            db.commit()
+            db.close()
+
+    def test_student_and_academics_displays_derive_legacy_grade_from_marks(self):
+        db = connect(self.database)
+        original = db.execute(
+            "SELECT exam_id,marks_obtained,maximum_marks,grade FROM examinations "
+            "WHERE student_id='demo-student-0001' LIMIT 1"
+        ).fetchone()
+        db.execute(
+            "UPDATE examinations SET marks_obtained=80,maximum_marks=100,grade='A' "
+            "WHERE exam_id=?",
+            (original["exam_id"],),
+        )
+        db.commit()
+        db.close()
+        try:
+            expected_cells = "<td>80</td><td>100</td><td>B</td>"
+            status, profile = self.request(
+                "Director", "/?page=student&id=demo-student-0001",
+            )
+            self.assertEqual(status, 200)
+            self.assertIn(expected_cells, profile)
+
+            status, academics = self.request("Director", "/?page=academics")
+            self.assertEqual(status, 200)
+            self.assertIn(expected_cells, academics)
+        finally:
+            db = connect(self.database)
+            db.execute(
+                "UPDATE examinations SET marks_obtained=?,maximum_marks=?,grade=? "
+                "WHERE exam_id=?",
+                (
+                    original["marks_obtained"], original["maximum_marks"],
+                    original["grade"], original["exam_id"],
+                ),
             )
             db.commit()
             db.close()
