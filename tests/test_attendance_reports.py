@@ -1,5 +1,6 @@
 import csv
 import io
+import re
 import tempfile
 import threading
 import unittest
@@ -46,9 +47,16 @@ class AttendanceReportTests(unittest.TestCase):
             opener = build_opener(
                 ProxyHandler({}), HTTPCookieProcessor(CookieJar())
             )
+            login_page = opener.open(
+                self.base_url + "/login", timeout=10,
+            ).read().decode()
+            login_csrf = re.search(
+                r'name="login_csrf" value="([^"]+)"', login_page,
+            ).group(1)
             login = urlencode({
                 "email": credential["email"],
                 "password": credential["password"],
+                "login_csrf": login_csrf,
             }).encode()
             opener.open(Request(self.base_url + "/login", data=login), timeout=10)
             self.clients[role] = opener

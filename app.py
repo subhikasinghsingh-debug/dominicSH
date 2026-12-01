@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
 import html
+import math
 import mimetypes
 import os
 import re
@@ -16,6 +17,9 @@ import secrets
 import sqlite3
 import ssl
 import sys
+import shutil
+import threading
+import time
 from datetime import date, datetime, timedelta, timezone
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -84,6 +88,10 @@ ROLE_MODULES = {
     "Technical Team": {"dashboard", "boards", "issues"},
 }
 PAGE_ALIASES = {"examinations": "academics"}
+LOGIN_ATTEMPT_WINDOW_SECONDS = 300
+LOGIN_ATTEMPT_LIMIT = 5
+_login_attempt_lock = threading.Lock()
+_login_attempts: dict[str, list[float]] = {}
 ANNOUNCEMENT_AUDIENCES = {
     "Class Teacher": ("All School", "Students and Staff", "Students and Parents", "Staff"),
     "Subject Teacher": ("All School", "Students and Staff", "Students and Parents", "Staff"),
@@ -165,6 +173,194 @@ def verify_password(password: str, user: sqlite3.Row) -> bool:
         "sha256", password.encode("utf-8"), salt, user["password_iterations"]
     )
     return secrets.compare_digest(actual.hex(), user["password_hash"])
+
+
+def validate_database_backup(backup_path: Path) -> None:
+    if not backup_path.is_file():
+        raise FileNotFoundError(f"Database backup does not exist: {backup_path}")
+    uri = backup_path.resolve().as_uri() + "?mode=ro"
+    with sqlite3.connect(uri, uri=True) as db:
+        integrity = db.execute("PRAGMA integrity_check").fetchone()[0]
+        if integrity != "ok":
+            raise sqlite3.DatabaseError(f"Backup integrity check failed: {integrity}")
+        foreign_key_errors = db.execute("PRAGMA foreign_key_check").fetchall()
+        if foreign_key_errors:
+            raise sqlite3.DatabaseError(
+                f"Backup contains {len(foreign_key_errors)} foreign-key violation(s)"
+            )
+
+
+def create_database_backup(database: Path) -> Path:
+    if not database.is_file() or database.stat().st_size == 0:
+        raise FileNotFoundError("The active database is not available to back up.")
+    backup_dir = database.parent / "backups"
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup_dir.chmod(0o700)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    destination = backup_dir / (
+        f"school-command-{timestamp}-{secrets.token_hex(4)}.sqlite3"
+    )
+    if destination.resolve() == database.resolve():
+        raise ValueError("A backup cannot overwrite the active database.")
+    try:
+        destination.touch(mode=0o600, exist_ok=False)
+        destination.chmod(0o600)
+        with sqlite3.connect(str(database)) as source, sqlite3.connect(
+            str(destination)
+        ) as target:
+            source.backup(target)
+        validate_database_backup(destination)
+    except Exception:
+        destination.unlink(missing_ok=True)
+        raise
+    return destination
+
+
+def _login_attempt_key(address: str, username: str) -> str:
+    normalized_user = username.strip().casefold()
+    return hashlib.sha256(
+        f"{address}\0{normalized_user}".encode("utf-8")
+    ).hexdigest()
+
+
+def login_throttle(address: str, username: str) -> int:
+    now = time.monotonic()
+    key = _login_attempt_key(address, username)
+    with _login_attempt_lock:
+        for attempt_key in tuple(_login_attempts):
+            recent = [
+                attempt for attempt in _login_attempts[attempt_key]
+                if now - attempt < LOGIN_ATTEMPT_WINDOW_SECONDS
+            ]
+            if recent:
+                _login_attempts[attempt_key] = recent
+            else:
+                del _login_attempts[attempt_key]
+        attempts = _login_attempts.get(key, [])
+        if len(attempts) < LOGIN_ATTEMPT_LIMIT:
+            return 0
+        return max(
+            1,
+            math.ceil(
+                LOGIN_ATTEMPT_WINDOW_SECONDS - (now - attempts[0])
+            ),
+        )
+
+
+def record_login_failure(address: str, username: str) -> None:
+    key = _login_attempt_key(address, username)
+    now = time.monotonic()
+    with _login_attempt_lock:
+        attempts = [
+            attempt for attempt in _login_attempts.get(key, [])
+            if now - attempt < LOGIN_ATTEMPT_WINDOW_SECONDS
+        ]
+        attempts.append(now)
+        _login_attempts[key] = attempts
+
+
+def clear_login_failures(address: str, username: str) -> None:
+    key = _login_attempt_key(address, username)
+    with _login_attempt_lock:
+        _login_attempts.pop(key, None)
+
+
+def record_audit(
+    db: sqlite3.Connection,
+    user: sqlite3.Row,
+    action: str,
+    record_type: str,
+    record_id: str,
+) -> None:
+    db.execute(
+        "INSERT INTO audit_events "
+        "(audit_id,actor_id,actor_role,action,record_type,record_id,created_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (
+            "audit-" + secrets.token_hex(12),
+            user["user_id"],
+            user["role"],
+            action,
+            record_type,
+            record_id,
+            datetime.now(timezone.utc).isoformat(),
+        ),
+    )
+
+
+def backup_files(database: Path) -> list[Path]:
+    backup_dir = database.parent / "backups"
+    if not backup_dir.is_dir():
+        return []
+    return sorted(
+        (
+            path for path in backup_dir.iterdir()
+            if path.is_file()
+            and re.fullmatch(
+                r"school-command-\d{8}T\d{6}Z-[a-f0-9]{8}\.sqlite3",
+                path.name,
+            )
+        ),
+        reverse=True,
+    )
+
+
+def audit_history_page(db: sqlite3.Connection) -> str:
+    rows = db.execute(
+        "SELECT actor_id,actor_role,action,record_type,record_id,created_at "
+        "FROM audit_events ORDER BY created_at DESC,audit_id DESC LIMIT 250"
+    ).fetchall()
+    headers = ("Actor", "Role", "Action", "Record type", "Record reference", "Timestamp (UTC)")
+    table_headers = "".join(f"<th>{label}</th>" for label in headers)
+    table_rows = "".join(
+        "<tr>" + "".join(
+            f"<td>{html.escape(str(row[index]))}</td>"
+            for index in range(len(headers))
+        ) + "</tr>"
+        for row in rows
+    )
+    table = (
+        f'<div class="table-wrap"><table><thead><tr>{table_headers}</tr></thead>'
+        f"<tbody>{table_rows}</tbody></table></div>"
+        if rows else '<div class="empty">No audit records are available.</div>'
+    )
+    return (
+        '<main><h1>Audit history</h1>'
+        '<p class="sub">Recent operational changes. Credentials, passwords, and session tokens are never recorded.</p>'
+        f"{table}</main>"
+    )
+
+
+def database_backups_page(
+    database: Path, user: sqlite3.Row, message: str = "",
+) -> str:
+    files = backup_files(database)
+    if files:
+        table_rows = []
+        for path in files:
+            download_url = "/backups/download?" + urlencode({"name": path.name})
+            table_rows.append(
+                "<tr>"
+                f"<td>{html.escape(path.name)}</td>"
+                f"<td>{path.stat().st_size:,} bytes</td>"
+                f'<td><a href="{html.escape(download_url, quote=True)}">Download</a></td>'
+                "</tr>"
+            )
+        table = (
+            '<div class="table-wrap"><table><thead><tr>'
+            "<th>Backup</th><th>Size</th><th>Action</th></tr></thead>"
+            f"<tbody>{''.join(table_rows)}</tbody></table></div>"
+        )
+    else:
+        table = '<div class="empty">No validated backups are available.</div>'
+    notice = f'<div class="notice">{html.escape(message)}</div>' if message else ""
+    return (
+        '<main><h1>Database backups</h1>'
+        '<p class="sub">Create a new, non-overwriting SQLite snapshot. Each backup is checked for database integrity and foreign-key errors.</p>'
+        f"{notice}{table}<section class=\"panel\"><form method=\"post\" action=\"/backups/create\">"
+        f'<input type="hidden" name="csrf" value="{html.escape(user["csrf_token"])}">'
+        '<button type="submit">Create and validate backup</button></form></section></main>'
+    )
 
 
 def ensure_database(database: Path) -> list[dict[str, str]]:
@@ -340,7 +536,7 @@ def verify_database(database: Path) -> list[str]:
     return errors
 
 
-def _login_content(show_error: bool = False) -> str:
+def _login_content(show_error: bool = False, csrf_token: str = "") -> str:
     error = (
         '<p class="login-error" role="alert" aria-live="assertive">'
         "The email address or password was not accepted. Please try again.</p>"
@@ -357,6 +553,7 @@ def _login_content(show_error: bool = False) -> str:
 <p class="sub">Sign in to access your dashboard</p>
 {error}
 <form method="post" action="/login" id="login-form">
+<input type="hidden" name="login_csrf" value="{html.escape(csrf_token, quote=True)}">
 <div class="login-field">
 <label for="email">Email address</label>
 <div class="login-input-wrap">
@@ -454,6 +651,10 @@ def _page_start(title: str, active: str, user: sqlite3.Row | None = None) -> str
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{html.escape(title)} · SCHOOL COMMAND</title>
+<meta name="theme-color" content="#245541">
+<link rel="manifest" href="/static/manifest.webmanifest">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="SCHOOL COMMAND">
 <style>
 :root{{--green:#245541;--green-dark:#173d2e;--green-soft:#e6efe7;--ink:#24352c;--muted:#58695f;--line:rgba(54,79,63,.16);--bg:#f4f2e9;--red:#a63838;--amber:#805411;--gold:#d4be80;
 --glass-ivory:rgba(255,255,255,.43);--glass-white:rgba(255,255,255,.34);--glass-strong:rgba(255,255,255,.57);--glass-border:rgba(255,255,255,.74);--glass-blur:blur(28px) saturate(180%);--glass-shadow:0 18px 48px rgba(48,63,46,.10),0 3px 12px rgba(48,63,46,.045),inset 0 1px 0 rgba(255,255,255,.5);--glass-shadow-hover:0 22px 54px rgba(48,63,46,.14),0 6px 16px rgba(48,63,46,.07),inset 0 1px 0 rgba(255,255,255,.7);--radius-sm:13px;--radius-md:20px;--radius-lg:28px;--space-1:4px;--space-2:8px;--space-3:12px;--space-4:16px;--space-5:24px;--font-body:system-ui,-apple-system,"Segoe UI",sans-serif;--font-display:Georgia,"Times New Roman",serif;--text-sm:12px;--text-base:14px;--text-lg:17px;--motion-fast:160ms ease;--motion-smooth:220ms cubic-bezier(.2,.7,.2,1)}}
@@ -694,7 +895,7 @@ def _page_end() -> str:
         });
     });
 })();
-</script></body></html>"""
+</script><script src="/static/js/pwa.js" defer></script></body></html>"""
 
 
 def _navigation(user: sqlite3.Row, active_module: str) -> str:
@@ -1811,6 +2012,26 @@ def attendance_page(
         '</div><div style="margin-top:14px"><button type="submit">View history</button></div>'
         '</form><br>' + history_content + "</section>"
     )
+    update_panel = ""
+    if can_manage:
+        update_panel = (
+            '<section class="panel"><h2>Update individual attendance</h2>'
+            '<form method="post" action="/attendance/update">'
+            f'<input type="hidden" name="csrf" value="{html.escape(user["csrf_token"])}">'
+            '<label>Student<select name="student_id" required>'
+            '<option value="">Select a student</option>' +
+            "".join(
+                f'<option value="{html.escape(row["student_id"])}">'
+                f'{html.escape(row["full_name"])} · {html.escape(row["admission_number"])}</option>'
+                for row in students
+            ) + '</select></label>'
+            '<div class="grid">'
+            '<div><label>Date</label><input name="attendance_date" type="date" required></div>'
+            '<div><label>Status</label><select name="status" required>'
+            '<option>Present</option><option>Absent</option><option>Late</option>'
+            '<option>Leave</option></select></div>'
+            '</div><button type="submit">Save attendance change</button></form></section>'
+        )
 
     return (
         '<main><div class="dashboard-head"><div><p class="eyebrow">People & learning</p>'
@@ -1818,7 +2039,7 @@ def attendance_page(
         'absent students and student history.</p></div></div>' +
         notice + selection_form + cards + roster_panel +
         '<section class="panel" style="margin-top:18px"><h2>Date-wise attendance overview</h2>' +
-        overview_table + "</section>" + absent_controls + history_panel + "</main>"
+        overview_table + "</section>" + update_panel + absent_controls + history_panel + "</main>"
     )
 
 
@@ -2424,6 +2645,61 @@ def attendance_report_csv(
     raise ValueError("Unknown attendance export.")
 
 
+def pagination_controls(
+    page: str,
+    params: dict[str, list[str]],
+    current_page: int,
+    page_size: int,
+    total_records: int,
+) -> str:
+    page_count = max(1, (total_records + page_size - 1) // page_size)
+    start = (current_page - 1) * page_size + 1 if total_records else 0
+    end = min(current_page * page_size, total_records)
+    query_values = {
+        key: values for key, values in params.items()
+        if key not in {"p", "page_size"}
+    }
+
+    def page_link(target_page: int, label: str) -> str:
+        values = {
+            **query_values,
+            "p": [str(target_page)],
+            "page_size": [str(page_size)],
+        }
+        href = "/?" + urlencode(values, doseq=True)
+        return f'<a class="button" href="{html.escape(href, quote=True)}">{label}</a>'
+
+    hidden_filters = "".join(
+        f'<input type="hidden" name="{html.escape(key, quote=True)}" '
+        f'value="{html.escape(value, quote=True)}">'
+        for key, values in query_values.items()
+        for value in values
+    )
+    size_options = "".join(
+        f'<option value="{size}"{" selected" if size == page_size else ""}>{size}</option>'
+        for size in (25, 50, 100)
+    )
+    previous = (
+        page_link(current_page - 1, "Previous")
+        if current_page > 1 else '<span class="button" aria-disabled="true">Previous</span>'
+    )
+    next_page = (
+        page_link(current_page + 1, "Next")
+        if current_page < page_count else
+        '<span class="button" aria-disabled="true">Next</span>'
+    )
+    return (
+        '<section class="panel pagination" aria-label="Table pagination">'
+        f'<p>Showing {start:,}-{end:,} of {total_records:,} records · '
+        f'Page {current_page} of {page_count}</p>'
+        f'{previous} {next_page}'
+        '<form method="get" action="/" class="inline">'
+        f'<input type="hidden" name="page" value="{html.escape(page, quote=True)}">'
+        f'{hidden_filters}<label>Rows per page <select name="page_size">{size_options}</select></label>'
+        '<button type="submit">Apply</button></form></section>'
+    )
+
+
 def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
                 params: dict[str, list[str]] | None = None) -> str:
     if not can_access_module(user, page):
@@ -2477,8 +2753,7 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
             s.roll_number, a.status FROM attendance a
             JOIN students s ON s.student_id=a.student_id
             JOIN class_sections c ON c.section_id=s.section_id
-            WHERE 1=1 ORDER BY a.attendance_date DESC,c.class_name,c.section_name,s.roll_number
-            LIMIT 1500""",
+            WHERE 1=1 ORDER BY a.attendance_date DESC,c.class_name,c.section_name,s.roll_number""",
             ["Date", "Student", "Class", "Section", "Roll", "Status"],
         ),
         "fees": (
@@ -2551,15 +2826,18 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
         "reports": (
             "Student report cards", "Report-card summaries are calculated from each student's examination records.",
             """SELECT s.full_name,s.admission_number,c.class_name,c.section_name,
-            COUNT(e.exam_id),ROUND(AVG(100.0*e.marks_obtained/e.maximum_marks),1),
-            CASE WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=90 THEN 'A+'
-                 WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=80 THEN 'A'
-                 WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=70 THEN 'B'
-                 WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=60 THEN 'C' ELSE 'D' END
-            FROM students s JOIN class_sections c ON c.section_id=s.section_id
-            JOIN examinations e ON e.student_id=s.student_id
-            WHERE 1=1 GROUP BY s.student_id ORDER BY c.class_name,c.section_name,s.full_name""",
-            ["Student", "Admission no.", "Class", "Section", "Subject records",
+            e.academic_session,COUNT(e.exam_id),
+            ROUND(100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks),1),
+            CASE WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=90 THEN 'A+'
+                 WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=80 THEN 'A'
+                 WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=70 THEN 'B'
+                 WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=60 THEN 'C' ELSE 'D' END
+            FROM students s JOIN examinations e ON e.student_id=s.student_id
+            JOIN class_sections c ON c.section_id=e.section_id
+            WHERE 1=1 GROUP BY s.student_id,e.academic_session,e.section_id
+            ORDER BY c.class_name,c.section_name,e.academic_session,s.full_name""",
+            ["Student", "Admission no.", "Class", "Section", "Academic session",
+             "Subject records",
              "Average score", "Overall grade"],
         ),
     }
@@ -2969,7 +3247,28 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
             _filter_control("q", "Student", filter_values["q"], placeholder="Name or admission no.")
             + _filter_control("class_name", "Class", filter_values["class_name"], classes))
 
-    if page == "announcements":
+    pagination_html = ""
+    if page in {"students", "staff", "attendance", "payments"}:
+        page_size_text = params.get("page_size", ["25"])[0]
+        page_size = int(page_size_text) if page_size_text in {"25", "50", "100"} else 25
+        try:
+            current_page = max(1, int(params.get("p", ["1"])[0]))
+        except ValueError:
+            current_page = 1
+        total_records = db.execute(
+            "SELECT COUNT(*) FROM (" + query + ") AS filtered_records",
+            scoped_params,
+        ).fetchone()[0]
+        page_count = max(1, (total_records + page_size - 1) // page_size)
+        current_page = min(current_page, page_count)
+        fetched_rows = db.execute(
+            query + " LIMIT ? OFFSET ?",
+            (*scoped_params, page_size, (current_page - 1) * page_size),
+        ).fetchall()
+        pagination_html = pagination_controls(
+            page, params, current_page, page_size, total_records,
+        )
+    elif page == "announcements":
         fetched_rows = db.execute(query, (user["user_id"], *scoped_params)).fetchall()
     else:
         fetched_rows = db.execute(query, scoped_params).fetchall()
@@ -3044,6 +3343,42 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
 <div><label>Amount</label><input name="amount" type="number" min="1" required></div>
 <div><label>Method</label><select name="method" required><option>Cash</option><option>Card</option><option>Bank Transfer</option><option>Cheque</option><option>Online</option></select></div>
 </div><button type="submit">Record payment</button></form></section>"""
+    elif page == "buses" and user["role"] in ADMIN_ROLES:
+        bus_options = "".join(
+            f'<option value="{html.escape(row["bus_id"])}">'
+            f'{html.escape(row["bus_number"])} · {html.escape(row["route"])}</option>'
+            for row in db.execute(
+                "SELECT bus_id,bus_number,route FROM buses ORDER BY bus_number"
+            )
+        )
+        forms = f"""<div class="grid">
+<section class="panel"><h2>Register bus</h2>
+<form method="post" action="/buses/add"><input type="hidden" name="csrf" value="{html.escape(user['csrf_token'])}">
+<div class="grid">
+<div><label>Bus number</label><input name="bus_number" required maxlength="40"></div>
+<div><label>Registration number</label><input name="registration_number" required maxlength="40"></div>
+<div><label>Driver name</label><input name="driver_name" required maxlength="120"></div>
+<div><label>Driver phone</label><input name="driver_phone" required maxlength="30"></div>
+<div><label>Route</label><input name="route" required maxlength="200"></div>
+<div><label>Capacity</label><input name="capacity" type="number" min="1" max="100" required></div>
+<div><label>Latitude</label><input name="latitude" type="number" min="-90" max="90" step="0.0001" value="26.9124" required></div>
+<div><label>Longitude</label><input name="longitude" type="number" min="-180" max="180" step="0.0001" value="75.7873" required></div>
+</div><label>Status</label><select name="status" required><option>Active</option><option>Maintenance</option><option>Inactive</option></select>
+<button type="submit">Register bus</button></form></section>
+<section class="panel"><h2>Update bus</h2>
+<form method="post" action="/buses/update"><input type="hidden" name="csrf" value="{html.escape(user['csrf_token'])}">
+<label>Bus<select name="bus_id" required><option value="">Select</option>{bus_options}</select></label>
+<div class="grid">
+<div><label>Bus number</label><input name="bus_number" required maxlength="40"></div>
+<div><label>Registration number</label><input name="registration_number" required maxlength="40"></div>
+<div><label>Driver name</label><input name="driver_name" required maxlength="120"></div>
+<div><label>Driver phone</label><input name="driver_phone" required maxlength="30"></div>
+<div><label>Route</label><input name="route" required maxlength="200"></div>
+<div><label>Capacity</label><input name="capacity" type="number" min="1" max="100" required></div>
+<div><label>Latitude (blank keeps current)</label><input name="latitude" type="number" min="-90" max="90" step="0.0001"></div>
+<div><label>Longitude (blank keeps current)</label><input name="longitude" type="number" min="-180" max="180" step="0.0001"></div>
+</div><label>Status</label><select name="status" required><option>Active</option><option>Maintenance</option><option>Inactive</option></select>
+<button type="submit">Save bus details</button></form></section></div>"""
     elif page == "attendance" and user["role"] in ADMIN_ROLES | {"Class Teacher"}:
         scope, params = student_scope(user, "s", "c")
         student_options = "".join(
@@ -3069,9 +3404,11 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
         exam_options = "".join(
             f'<option value="{html.escape(row["exam_id"])}">'
             f'{html.escape(row["full_name"])} · {html.escape(row["class_name"])} '
-            f'{html.escape(row["subject"])} · {html.escape(row["examination_name"])}</option>'
+            f'{html.escape(row["subject"])} · {html.escape(row["examination_name"])} '
+            f'({row["marks_obtained"]}/{row["maximum_marks"]})</option>'
             for row in db.execute(
-                "SELECT e.exam_id,e.subject,e.examination_name,s.full_name,c.class_name "
+                "SELECT e.exam_id,e.subject,e.examination_name,e.marks_obtained,"
+                "e.maximum_marks,s.full_name,c.class_name "
                 "FROM examinations e JOIN students s ON s.student_id=e.student_id "
                 "JOIN class_sections c ON c.section_id=e.section_id "
                 "WHERE " + scope +
@@ -3079,11 +3416,59 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
                 params,
             )
         )
-        forms = f"""<section class="panel"><h2>Update examination mark</h2>
+        student_scope_sql, student_params = student_scope(user, "s", "c")
+        student_options = "".join(
+            f'<option value="{html.escape(row["student_id"])}">'
+            f'{html.escape(row["full_name"])} · {html.escape(row["class_name"])} '
+            f'{html.escape(row["section_name"])}</option>'
+            for row in db.execute(
+                "SELECT s.student_id,s.full_name,c.class_name,c.section_name "
+                "FROM students s JOIN class_sections c ON c.section_id=s.section_id "
+                "WHERE s.status='Active' AND " + student_scope_sql +
+                " ORDER BY c.class_name,c.section_name,s.roll_number",
+                student_params,
+            )
+        )
+        if user["role"] == "Subject Teacher" and user["employee_id"]:
+            subject_options = "".join(
+                f'<option value="{html.escape(row["subject"])}">{html.escape(row["subject"])}</option>'
+                for row in db.execute(
+                    "SELECT DISTINCT subject FROM teacher_assignments "
+                    "WHERE employee_id=? ORDER BY subject",
+                    (user["employee_id"],),
+                )
+            )
+        else:
+            subject_options = "".join(
+                f'<option value="{html.escape(row["subject"])}">{html.escape(row["subject"])}</option>'
+                for row in db.execute(
+                    "SELECT DISTINCT subject FROM examinations ORDER BY subject"
+                )
+            )
+        forms = f"""<div class="grid"><section class="panel"><h2>Update examination mark</h2>
 <form method="post" action="/academics/update"><input type="hidden" name="csrf" value="{html.escape(user['csrf_token'])}">
 <label>Student and examination <select name="exam_id" required>{exam_options}</select></label>
-<label>Marks <input name="marks" type="number" min="0" required></label>
-<button type="submit">Save mark</button></form></section>"""
+<div class="grid">
+<div><label>Examination name (blank keeps current)</label><input name="examination_name" maxlength="120"></div>
+<div><label>Subject (blank keeps current)</label><select name="subject"><option value="">Keep current</option>{subject_options}</select></div>
+<div><label>Marks obtained</label><input name="marks" type="number" min="0" required></div>
+<div><label>Maximum marks (blank keeps current)</label><input name="maximum_marks" type="number" min="1" max="10000"></div>
+</div><button type="submit">Save examination details</button></form></section>
+<section class="panel"><h2>Enter examination mark</h2>
+<form method="post" action="/academics/add"><input type="hidden" name="csrf" value="{html.escape(user['csrf_token'])}">
+<label>Student<select name="student_id" required><option value="">Select</option>{student_options}</select></label>
+<div class="grid">
+<div><label>Examination name</label><input name="examination_name" maxlength="120" required></div>
+<div><label>Subject</label><select name="subject" required><option value="">Select</option>{subject_options}</select></div>
+<div><label>Marks obtained</label><input name="marks" type="number" min="0" required></div>
+<div><label>Maximum marks</label><input name="maximum_marks" type="number" min="1" max="10000" value="100" required></div>
+</div><button type="submit">Enter mark</button></form></section></div>"""
+        if user["role"] in ADMIN_ROLES:
+            forms += f"""<section class="panel"><h2>Delete examination record</h2>
+<p>Deleting a record removes it from report-card calculations.</p>
+<form method="post" action="/academics/delete"><input type="hidden" name="csrf" value="{html.escape(user['csrf_token'])}">
+<label>Student and examination <select name="exam_id" required>{exam_options}</select></label>
+<button class="danger" type="submit">Delete examination record</button></form></section>"""
     elif page == "boards" and user["role"] in ADMIN_ROLES | {"Technical Team"}:
         board_options = "".join(
             f'<option value="{html.escape(row["board_id"])}">'
@@ -3356,7 +3741,7 @@ def module_page(db: sqlite3.Connection, page: str, user: sqlite3.Row,
     return (
         f'<main><h1>{heading}</h1><p class="sub">{description} · {len(rows):,} displayed records.</p>'
         f'{filter_controls}{export_link}{staff_tools}{class_tools}{student_tools}{table}'
-        f'{section_roster_actions}{forms}{maintenance}</main>'
+        f'{pagination_html}{section_roster_actions}{forms}{maintenance}</main>'
     )
 
 
@@ -3372,7 +3757,7 @@ def student_profile(db: sqlite3.Connection, student_id: str, user: sqlite3.Row) 
         "COALESCE(g.mother_name,'') AS mother_name,"
         "COALESCE(g.emergency_contact,'') AS emergency_contact,"
         "s.bus_id,c.class_name,c.section_name,"
-        "b.bus_number,b.route,s.is_demo "
+        "b.bus_number,b.route,b.status AS bus_status,s.is_demo "
         "FROM students s JOIN class_sections c ON c.section_id=s.section_id "
         "LEFT JOIN buses b ON b.bus_id=s.bus_id "
         "LEFT JOIN student_guardian_details g ON g.student_id=s.student_id "
@@ -3383,23 +3768,43 @@ def student_profile(db: sqlite3.Connection, student_id: str, user: sqlite3.Row) 
         if user["role"] not in ADMIN_ROLES:
             raise PermissionError
         raise LookupError
-    attendance = db.execute(
-        "SELECT attendance_date,status,is_demo FROM attendance "
-        "WHERE student_id=? ORDER BY attendance_date DESC LIMIT 30",
-        (student_id,),
-    ).fetchall()
-    attendance_counts = db.execute(
-        "SELECT status,COUNT(*) AS count FROM attendance "
-        "WHERE student_id=? GROUP BY status",
-        (student_id,),
-    ).fetchall()
-    attendance_summary = {item["status"]: item["count"] for item in attendance_counts}
-    present = attendance_summary.get("Present", 0)
-    late = attendance_summary.get("Late", 0)
-    absent = attendance_summary.get("Absent", 0)
-    leave = attendance_summary.get("Leave", 0)
-    recorded = present + late + absent + leave
-    attendance_rate = (present + late) * 100 / recorded if recorded else 0
+    attendance_card = ""
+    attendance_section = ""
+    if can_access_module(user, "attendance"):
+        attendance = db.execute(
+            "SELECT attendance_date,status,is_demo FROM attendance "
+            "WHERE student_id=? ORDER BY attendance_date DESC LIMIT 30",
+            (student_id,),
+        ).fetchall()
+        attendance_counts = db.execute(
+            "SELECT status,COUNT(*) AS count FROM attendance "
+            "WHERE student_id=? GROUP BY status",
+            (student_id,),
+        ).fetchall()
+        attendance_summary = {
+            item["status"]: item["count"] for item in attendance_counts
+        }
+        present = attendance_summary.get("Present", 0)
+        late = attendance_summary.get("Late", 0)
+        absent = attendance_summary.get("Absent", 0)
+        leave = attendance_summary.get("Leave", 0)
+        recorded = present + late + absent + leave
+        attendance_rate = (present + late) * 100 / recorded if recorded else 0
+        attendance_card = (
+            '<section class="card"><div class="label">Attendance rate</div>'
+            f'<div class="value">{attendance_rate:.1f}%</div>'
+            f'<div class="hint">{recorded} days recorded</div></section>'
+        )
+        attendance_section = (
+            f'<p><strong>Attendance summary:</strong> '
+            f'{present} present, {late} late, {absent} absent, {leave} leave '
+            f'({attendance_rate:.1f}% present/late rate).</p>'
+            '<h3>Attendance history</h3>' +
+            _table(
+                ["Date", "Status"], [tuple(row)[:2] for row in attendance],
+                [bool(row["is_demo"]) for row in attendance],
+            )
+        )
 
     academic_scope, academic_params = student_scope(user, "s", "c", "e.subject")
     academics = db.execute(
@@ -3472,10 +3877,7 @@ def student_profile(db: sqlite3.Connection, student_id: str, user: sqlite3.Row) 
     fee_status = "Paid" if fees and total_outstanding == 0 else "Outstanding" if fees else "No fee record"
 
     profile_summary = (
-        '<div class="profile-summary">'
-        '<section class="card"><div class="label">Attendance rate</div>'
-        f'<div class="value">{attendance_rate:.1f}%</div>'
-        f'<div class="hint">{recorded} days recorded</div></section>'
+        '<div class="profile-summary">' + attendance_card +
         '<section class="card"><div class="label">Applicable fees</div>'
         f'<div class="value">{html.escape(money(total_applicable))}</div>'
         '<div class="hint">Across displayed sessions</div></section>'
@@ -3515,14 +3917,7 @@ def student_profile(db: sqlite3.Connection, student_id: str, user: sqlite3.Row) 
             f'<strong>Section:</strong> {html.escape(row["section_name"])} &nbsp; '
             f'<strong>Roll number:</strong> {html.escape(str(row["roll_number"]))} &nbsp; '
             f'<strong>Academic session:</strong> {html.escape(row["academic_session"])}</p>'
-            f'<p><strong>Attendance summary:</strong> '
-            f'{present} present, {late} late, {absent} absent, {leave} leave '
-            f'({attendance_rate:.1f}% present/late rate).</p>'
-            '<h3>Attendance history</h3>' +
-            _table(
-                ["Date", "Status"], [tuple(row)[:2] for row in attendance],
-                [bool(row["is_demo"]) for row in attendance],
-            ) +
+            + attendance_section +
             '<h3 style="margin-top:18px">Previous academic information</h3>' +
             _table(
                 ["Examination", "Subject", "Marks", "Out of", "Grade", "Session"],
@@ -3573,6 +3968,7 @@ def student_profile(db: sqlite3.Connection, student_id: str, user: sqlite3.Row) 
             '<section class="panel"><h2>Transport information</h2>'
             f'<p><strong>Assigned bus:</strong> {html.escape(row["bus_number"] or "Not assigned")}</p>'
             f'<p><strong>Route:</strong> {html.escape(row["route"] or "Not assigned")}</p>'
+            f'<p><strong>Bus status:</strong> {html.escape(row["bus_status"] or "Not assigned")}</p>'
         )
         if user["role"] in ADMIN_ROLES:
             bus_options = "".join(
@@ -3665,6 +4061,8 @@ class SchoolHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        if url_path == "/static/service-worker.js":
+            self.send_header("Service-Worker-Allowed", "/")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(payload)
@@ -3700,6 +4098,65 @@ class SchoolHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path)
         if path.path.startswith("/static/"):
             self.send_static(path.path)
+            return
+        if path.path in {"/audit", "/backups", "/backups/download"}:
+            user = self.user()
+            if not user:
+                self.redirect("/login")
+                return
+            if user["role"] not in ADMIN_ROLES:
+                self.send_html(
+                    _page_start("Not authorized", "", user) +
+                    "<main><h1>Not authorized</h1></main>" + _page_end(), 403,
+                )
+                return
+            if path.path == "/backups/download":
+                name = parse_qs(path.query).get("name", [""])[0]
+                if not re.fullmatch(
+                    r"school-command-\d{8}T\d{6}Z-[a-f0-9]{8}\.sqlite3",
+                    name,
+                ):
+                    self.send_html("<main><h1>Backup not found</h1></main>", 404)
+                    return
+                backup_path = self.database.parent / "backups" / name
+                try:
+                    validate_database_backup(backup_path)
+                except FileNotFoundError:
+                    self.send_html("<main><h1>Backup not found</h1></main>", 404)
+                    return
+                except sqlite3.Error:
+                    self.log_error("Backup validation failed")
+                    self.send_html(
+                        "<main><h1>Backup validation failed</h1></main>", 500,
+                    )
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/vnd.sqlite3")
+                self.send_header(
+                    "Content-Disposition", f'attachment; filename="{name}"',
+                )
+                self.send_header("Content-Length", str(backup_path.stat().st_size))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                with backup_path.open("rb") as backup_file:
+                    shutil.copyfileobj(backup_file, self.wfile)
+                return
+            if path.path == "/audit":
+                with database_connection(self.database) as db:
+                    content = audit_history_page(db)
+                title = "Audit history"
+            else:
+                message = (
+                    "Backup created and validated successfully."
+                    if parse_qs(path.query).get("created") == ["1"] else ""
+                )
+                content = database_backups_page(self.database, user, message)
+                title = "Database backups"
+            body = _page_start(title, "", user)
+            body += '<div class="app-shell">' + _navigation(user, "")
+            body += '<div class="workspace">' + content + "</div></div>"
+            self.send_html(body + _page_end())
             return
         if path.path.startswith("/export/attendance/"):
             user = self.user()
@@ -3754,21 +4211,26 @@ class SchoolHandler(BaseHTTPRequestHandler):
                     )
                     return
                 with database_connection(self.database) as db:
+                    scope, params = student_scope(user, "s", "c")
                     rows = db.execute(
                         "SELECT s.full_name,s.admission_number,c.class_name,c.section_name,"
-                        "COUNT(e.exam_id),ROUND(AVG(100.0*e.marks_obtained/e.maximum_marks),1),"
-                        "CASE WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=90 THEN 'A+' "
-                        "WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=80 THEN 'A' "
-                        "WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=70 THEN 'B' "
-                        "WHEN AVG(100.0*e.marks_obtained/e.maximum_marks)>=60 THEN 'C' ELSE 'D' END "
-                        "FROM students s JOIN class_sections c ON c.section_id=s.section_id "
-                        "JOIN examinations e ON e.student_id=s.student_id "
-                        "WHERE 1=1 GROUP BY s.student_id "
-                        "ORDER BY c.class_name,c.section_name,s.full_name"
+                        "e.academic_session,COUNT(e.exam_id),"
+                        "ROUND(100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks),1),"
+                        "CASE WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=90 THEN 'A+' "
+                        "WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=80 THEN 'A' "
+                        "WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=70 THEN 'B' "
+                        "WHEN 100.0*SUM(e.marks_obtained)/SUM(e.maximum_marks)>=60 THEN 'C' ELSE 'D' END "
+                        "FROM students s JOIN examinations e ON e.student_id=s.student_id "
+                        "JOIN class_sections c ON c.section_id=e.section_id "
+                        "WHERE " + scope +
+                        " GROUP BY s.student_id,e.academic_session,e.section_id "
+                        "ORDER BY c.class_name,c.section_name,e.academic_session,s.full_name",
+                        params,
                     ).fetchall()
                 self.send_csv(
                     "student-report-cards.csv",
-                    ["Student", "Admission no.", "Class", "Section", "Subject records", "Average score", "Overall grade"],
+                    ["Student", "Admission no.", "Class", "Section", "Academic session",
+                     "Subject records", "Average score", "Overall grade"],
                     [tuple(row) for row in rows],
                 )
                 return
@@ -3871,7 +4333,17 @@ class SchoolHandler(BaseHTTPRequestHandler):
             if user:
                 self.redirect("/")
                 return
-            self.send_html(_page_start("Sign in", "login") + _login_content() + _page_end())
+            login_csrf = secrets.token_urlsafe(24)
+            secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+            self.send_html(
+                _page_start("Sign in", "login") +
+                _login_content(csrf_token=login_csrf) + _page_end(),
+                headers=[(
+                    "Set-Cookie",
+                    f"school_login_csrf={login_csrf}; HttpOnly; SameSite=Lax; "
+                    f"Path=/; Max-Age=300{secure_cookie}",
+                )],
+            )
             return
         if path.path not in ("/", "/health"):
             self.send_html(_page_start("Not found", "", self.user()) + "<main><h1>Page not found</h1></main>" + _page_end(), 404)
@@ -3960,7 +4432,9 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
 <button class="danger" type="submit">Reset demo records</button></form></section>
 <section class="panel" style="margin-top:22px"><h2>Account credentials</h2>
 <p>Change usernames and passwords for the six demo roles.</p>
-<a class="button" href="/credentials">Configure account credentials</a></section>"""
+<a class="button" href="/credentials">Configure account credentials</a>
+<a class="button" href="/audit">Audit history</a>
+<a class="button" href="/backups">Database backups</a></section>"""
             if page == "dashboard":
                 content = content.replace("</main>", reset_notice + reset_panel + "</main>")
             elif page in ("students", "student", "staff", "classes") and reset_notice:
@@ -4007,7 +4481,46 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
         if self.path == "/login":
             username = form.get("username", form.get("email", [""]))[0].strip().lower()
             password = form.get("password", [""])[0]
+            cookie = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            login_cookie = cookie.get("school_login_csrf")
+            submitted_csrf = form.get("login_csrf", [""])[0]
+            if (
+                not login_cookie
+                or not secrets.compare_digest(login_cookie.value, submitted_csrf)
+            ):
+                self.send_html(
+                    _page_start("Request rejected", "login") +
+                    "<main><h1>Request rejected</h1><p>Reload the sign-in page and try again.</p></main>" +
+                    _page_end(),
+                    403,
+                )
+                return
+            address = self.client_address[0]
+            retry_after = login_throttle(address, username)
+            if retry_after:
+                next_csrf = secrets.token_urlsafe(24)
+                secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
+                self.send_html(
+                    _page_start("Sign in temporarily limited", "login") +
+                    _login_content(show_error=True, csrf_token=next_csrf) +
+                    _page_end(),
+                    429,
+                    [
+                        ("Retry-After", str(retry_after)),
+                        (
+                            "Set-Cookie",
+                            f"school_login_csrf={next_csrf}; HttpOnly; SameSite=Lax; "
+                            f"Path=/; Max-Age=300{secure_cookie}",
+                        ),
+                    ],
+                )
+                return
+            authenticated = False
             with database_connection(self.database) as db:
+                db.execute(
+                    "DELETE FROM app_sessions WHERE expires_at<=?",
+                    (datetime.now(timezone.utc).isoformat(),),
+                )
                 user = db.execute(
                     "SELECT * FROM demo_users WHERE lower(email)=? AND is_demo=1",
                     (username,),
@@ -4021,15 +4534,32 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         (hashlib.sha256(token.encode()).hexdigest(), user["user_id"], csrf,
                          (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat()),
                     )
+                    authenticated = True
                     self.redirect("/", [(
                         "Set-Cookie",
                         f"school_session={token}; HttpOnly; SameSite=Lax; Path=/; "
                         f"Max-Age=43200{secure_cookie}",
+                    ), (
+                        "Set-Cookie",
+                        f"school_login_csrf=; HttpOnly; SameSite=Lax; Path=/; "
+                        f"Max-Age=0{secure_cookie}",
                     )])
-                    return
+            if authenticated:
+                clear_login_failures(address, username)
+                return
+            record_login_failure(address, username)
+            next_csrf = secrets.token_urlsafe(24)
+            secure_cookie = "; Secure" if isinstance(self.connection, ssl.SSLSocket) else ""
             self.send_html(
-                _page_start("Sign in", "login") + _login_content(show_error=True) +
-                _page_end(), 401,
+                _page_start("Sign in", "login") +
+                _login_content(show_error=True, csrf_token=next_csrf) +
+                _page_end(),
+                401,
+                [(
+                    "Set-Cookie",
+                    f"school_login_csrf={next_csrf}; HttpOnly; SameSite=Lax; "
+                    f"Path=/; Max-Age=300{secure_cookie}",
+                )],
             )
             return
         user = self.user()
@@ -4040,6 +4570,26 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
             self.send_html(_page_start("Request rejected", "", user) +
                            "<main><h1>Request rejected</h1><p>Refresh the page and try again.</p></main>" +
                            _page_end(), 403)
+            return
+        if self.path == "/backups/create":
+            if user["role"] not in ADMIN_ROLES:
+                self.send_html("<main><h1>Not authorized</h1></main>", 403)
+                return
+            try:
+                backup_path = create_database_backup(self.database)
+            except (OSError, sqlite3.Error, ValueError) as error:
+                self.log_error("Database backup failed: %s", error)
+                self.send_html(
+                    "<main><h1>Database backup failed</h1>"
+                    "<p>The active database was not replaced. Check the application log and retry.</p></main>",
+                    500,
+                )
+                return
+            with database_connection(self.database) as db:
+                record_audit(
+                    db, user, "created", "database_backup", backup_path.name,
+                )
+            self.redirect("/backups?created=1")
             return
         if self.path == "/credentials/update":
             if user["role"] not in ADMIN_ROLES:
@@ -4247,6 +4797,15 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                             attendance_date, status,
                         ),
                     )
+                    attendance_row = db.execute(
+                        "SELECT attendance_id FROM attendance "
+                        "WHERE student_id=? AND attendance_date=?",
+                        (student_id, attendance_date),
+                    ).fetchone()
+                    record_audit(
+                        db, user, "recorded_or_updated", "attendance",
+                        attendance_row["attendance_id"],
+                    )
             self.redirect(
                 "/?page=attendance&" +
                 urlencode({
@@ -4274,7 +4833,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
             except ValueError:
                 self.send_html("<main><h1>Invalid attendance date</h1></main>", 400)
                 return
-            if status not in {"Present", "Absent", "Late"}:
+            if status not in {"Present", "Absent", "Late", "Leave"}:
                 self.send_html("<main><h1>Invalid attendance status</h1></main>", 400)
                 return
             scope, params = student_scope(user, "s", "c")
@@ -4305,29 +4864,128 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         "UPDATE attendance SET status=? WHERE student_id=? AND attendance_date=?",
                         (status, student_id, attendance_date),
                     )
+                    attendance_id = existing["attendance_id"]
+                    action = "updated"
                 else:
+                    attendance_id = "attendance-" + secrets.token_hex(12)
                     db.execute(
                         "INSERT INTO attendance "
                         "(attendance_id,student_id,attendance_date,status,is_demo) "
                         "VALUES (?,?,?,?,0)",
-                        ("attendance-" + secrets.token_hex(12), student_id, attendance_date, status),
+                        (attendance_id, student_id, attendance_date, status),
                     )
+                    action = "created"
+                record_audit(db, user, action, "attendance", attendance_id)
             self.redirect("/?page=attendance")
+            return
+        if self.path == "/academics/add":
+            if user["role"] not in ADMIN_ROLES | {"Class Teacher", "Subject Teacher"}:
+                self.send_html("<main><h1>Not authorized</h1></main>", 403)
+                return
+            student_id = form.get("student_id", [""])[0].strip()
+            examination_name = form.get("examination_name", [""])[0].strip()
+            subject = form.get("subject", [""])[0].strip()
+            try:
+                marks = int(form.get("marks", [""])[0])
+                maximum_marks = int(form.get("maximum_marks", [""])[0])
+            except ValueError:
+                self.send_html("<main><h1>Invalid examination mark</h1></main>", 400)
+                return
+            if (
+                not student_id or not examination_name or len(examination_name) > 120
+                or not subject or len(subject) > 80
+                or not 1 <= maximum_marks <= 10000
+                or not 0 <= marks <= maximum_marks
+            ):
+                self.send_html("<main><h1>Invalid examination mark</h1></main>", 400)
+                return
+            with database_connection(self.database) as db:
+                student = db.execute(
+                    "SELECT s.student_id,s.section_id,c.academic_session "
+                    "FROM students s JOIN class_sections c ON c.section_id=s.section_id "
+                    "WHERE s.student_id=?",
+                    (student_id,),
+                ).fetchone()
+                if not student:
+                    self.send_html("<main><h1>Student not found</h1></main>", 404)
+                    return
+                if user["role"] == "Class Teacher":
+                    section = db.execute(
+                        "SELECT 1 FROM class_sections "
+                        "WHERE section_id=? AND homeroom_teacher_id=?",
+                        (student["section_id"], user["employee_id"]),
+                    ).fetchone()
+                    if not section:
+                        self.send_html("<main><h1>Not authorized</h1></main>", 403)
+                        return
+                elif user["role"] == "Subject Teacher":
+                    assignment = db.execute(
+                        "SELECT 1 FROM teacher_assignments "
+                        "WHERE employee_id=? AND section_id=? AND subject=?",
+                        (user["employee_id"], student["section_id"], subject),
+                    ).fetchone()
+                    if not assignment:
+                        self.send_html("<main><h1>Not authorized</h1></main>", 403)
+                        return
+                duplicate = db.execute(
+                    "SELECT 1 FROM examinations WHERE student_id=? "
+                    "AND LOWER(TRIM(examination_name))=LOWER(TRIM(?)) "
+                    "AND LOWER(TRIM(subject))=LOWER(TRIM(?)) "
+                    "AND LOWER(TRIM(academic_session))=LOWER(TRIM(?))",
+                    (
+                        student_id, examination_name, subject,
+                        student["academic_session"],
+                    ),
+                ).fetchone()
+                if duplicate:
+                    self.send_html(
+                        "<main><h1>Duplicate examination record</h1>"
+                        "<p>This student already has a mark for this examination and subject.</p></main>",
+                        409,
+                    )
+                    return
+                percentage = marks * 100 / maximum_marks
+                grade = "A+" if percentage >= 90 else "A" if percentage >= 80 else "B" if percentage >= 70 else "C" if percentage >= 60 else "D"
+                exam_id = "exam-" + secrets.token_hex(12)
+                try:
+                    db.execute(
+                        "INSERT INTO examinations "
+                        "(exam_id,examination_name,subject,section_id,student_id,"
+                        "marks_obtained,maximum_marks,grade,academic_session,is_demo) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,0)",
+                        (exam_id, examination_name, subject, student["section_id"],
+                         student_id, marks, maximum_marks, grade,
+                         student["academic_session"]),
+                    )
+                except sqlite3.IntegrityError:
+                    self.send_html(
+                        "<main><h1>Duplicate examination record</h1>"
+                        "<p>This student already has a mark for this examination and subject.</p></main>",
+                        409,
+                    )
+                    return
+                record_audit(db, user, "created", "examination", exam_id)
+            self.redirect("/?page=academics")
             return
         if self.path == "/academics/update":
             if user["role"] not in ADMIN_ROLES | {"Class Teacher", "Subject Teacher"}:
                 self.send_html("<main><h1>Not authorized</h1></main>", 403)
                 return
-            exam_id = form.get("exam_id", [""])[0]
+            exam_id = form.get("exam_id", [""])[0].strip()
+            examination_name = form.get("examination_name", [""])[0].strip()
+            subject = form.get("subject", [""])[0].strip()
+            maximum_text = form.get("maximum_marks", [""])[0].strip()
             try:
                 marks = int(form.get("marks", [""])[0])
+                maximum_marks = int(maximum_text) if maximum_text else None
             except ValueError:
                 self.send_html("<main><h1>Invalid mark</h1></main>", 400)
                 return
             scope, params = student_scope(user, "s", "c", "e.subject")
             with database_connection(self.database) as db:
                 record = db.execute(
-                    "SELECT e.maximum_marks FROM examinations e "
+                    "SELECT e.exam_id,e.student_id,e.examination_name,e.subject,"
+                    "e.maximum_marks,e.academic_session FROM examinations e "
                     "JOIN students s ON s.student_id=e.student_id "
                     "JOIN class_sections c ON c.section_id=e.section_id "
                     "WHERE e.exam_id=? AND " + scope,
@@ -4336,21 +4994,106 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                 if not record:
                     self.send_html("<main><h1>Not authorized</h1><p>No accessible examination record was changed.</p></main>", 403)
                     return
-                if not 0 <= marks <= record["maximum_marks"]:
+                examination_name = examination_name or record["examination_name"]
+                subject = subject or record["subject"]
+                maximum_marks = (
+                    maximum_marks if maximum_marks is not None
+                    else record["maximum_marks"]
+                )
+                if (
+                    not examination_name or len(examination_name) > 120
+                    or not subject or len(subject) > 80
+                    or any(ord(character) < 32 for character in examination_name + subject)
+                    or not 1 <= maximum_marks <= 10000
+                    or not 0 <= marks <= maximum_marks
+                ):
                     self.send_html("<main><h1>Invalid mark</h1></main>", 400)
                     return
-                percentage = marks * 100 / record["maximum_marks"]
-                grade = "A+" if percentage >= 90 else "A" if percentage >= 80 else "B" if percentage >= 70 else "C" if percentage >= 60 else "D"
-                result = db.execute(
-                    "UPDATE examinations AS e SET marks_obtained=?,grade=? "
-                    "WHERE e.exam_id=? AND EXISTS ("
-                    "SELECT 1 FROM students s JOIN class_sections c ON c.section_id=e.section_id "
-                    "WHERE s.student_id=e.student_id AND " + scope + ")",
-                    (marks, grade, exam_id, *params),
+                if user["role"] == "Subject Teacher" and subject != record["subject"]:
+                    assignment = db.execute(
+                        "SELECT 1 FROM teacher_assignments "
+                        "WHERE employee_id=? AND section_id=(SELECT section_id FROM examinations WHERE exam_id=?) "
+                        "AND subject=?",
+                        (user["employee_id"], exam_id, subject),
+                    ).fetchone()
+                    if not assignment:
+                        self.send_html("<main><h1>Not authorized</h1></main>", 403)
+                        return
+                metadata_changed = (
+                    examination_name.strip().casefold()
+                    != record["examination_name"].strip().casefold()
+                    or subject.strip().casefold()
+                    != record["subject"].strip().casefold()
                 )
+                if metadata_changed:
+                    duplicate = db.execute(
+                        "SELECT 1 FROM examinations WHERE exam_id<>? AND student_id=? "
+                        "AND LOWER(TRIM(examination_name))=LOWER(TRIM(?)) "
+                        "AND LOWER(TRIM(subject))=LOWER(TRIM(?)) "
+                        "AND LOWER(TRIM(academic_session))=LOWER(TRIM(?))",
+                        (
+                            exam_id, record["student_id"], examination_name,
+                            subject, record["academic_session"],
+                        ),
+                    ).fetchone()
+                    if duplicate:
+                        self.send_html(
+                            "<main><h1>Duplicate examination record</h1>"
+                            "<p>This student already has a mark for this examination and subject.</p></main>",
+                            409,
+                        )
+                        return
+                percentage = marks * 100 / maximum_marks
+                grade = "A+" if percentage >= 90 else "A" if percentage >= 80 else "B" if percentage >= 70 else "C" if percentage >= 60 else "D"
+                try:
+                    result = db.execute(
+                        "UPDATE examinations AS e SET examination_name=?,subject=?,"
+                        "marks_obtained=?,maximum_marks=?,grade=? "
+                        "WHERE e.exam_id=? AND EXISTS ("
+                        "SELECT 1 FROM students s JOIN class_sections c "
+                        "ON c.section_id=e.section_id "
+                        "WHERE s.student_id=e.student_id AND " + scope + ")",
+                        (
+                            examination_name, subject, marks, maximum_marks,
+                            grade, exam_id, *params,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    self.send_html(
+                        "<main><h1>Duplicate examination record</h1></main>", 409,
+                    )
+                    return
                 if result.rowcount != 1:
                     self.send_html("<main><h1>Not authorized</h1><p>No accessible examination record was changed.</p></main>", 403)
                     return
+                record_audit(db, user, "updated", "examination", exam_id)
+            self.redirect("/?page=academics")
+            return
+        if self.path == "/academics/delete":
+            if user["role"] not in ADMIN_ROLES:
+                self.send_html("<main><h1>Not authorized</h1></main>", 403)
+                return
+            exam_id = form.get("exam_id", [""])[0].strip()
+            with database_connection(self.database) as db:
+                record = db.execute(
+                    "SELECT exam_id FROM examinations WHERE exam_id=?",
+                    (exam_id,),
+                ).fetchone()
+                if not record:
+                    self.send_html("<main><h1>Examination not found</h1></main>", 404)
+                    return
+                try:
+                    db.execute(
+                        "DELETE FROM examinations WHERE exam_id=?", (exam_id,),
+                    )
+                except sqlite3.IntegrityError:
+                    self.send_html(
+                        "<main><h1>Examination is referenced</h1>"
+                        "<p>Remove dependent records before deleting this examination.</p></main>",
+                        409,
+                    )
+                    return
+                record_audit(db, user, "deleted", "examination", exam_id)
             self.redirect("/?page=academics")
             return
         if self.path == "/payments/add":
@@ -4410,7 +5153,120 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                     "WHERE fee_id=?",
                     (paid_amount, pending_amount, payment_status, fee_id),
                 )
+                record_audit(db, user, "payment_recorded", "payment", payment_id)
             self.redirect("/?page=payments&payment_added=1")
+            return
+        if self.path in {"/buses/add", "/buses/update"}:
+            if user["role"] not in ADMIN_ROLES:
+                self.send_html("<main><h1>Not authorized</h1></main>", 403)
+                return
+            bus_id = form.get("bus_id", [""])[0].strip()
+            bus_number = form.get("bus_number", [""])[0].strip().upper()
+            registration_number = form.get("registration_number", [""])[0].strip().upper()
+            driver_name = form.get("driver_name", [""])[0].strip()
+            driver_phone = form.get("driver_phone", [""])[0].strip()
+            route = form.get("route", [""])[0].strip()
+            status = form.get("status", [""])[0].strip()
+            latitude_text = form.get("latitude", [""])[0].strip()
+            longitude_text = form.get("longitude", [""])[0].strip()
+            try:
+                capacity = int(form.get("capacity", [""])[0])
+                latitude = float(latitude_text) if latitude_text else None
+                longitude = float(longitude_text) if longitude_text else None
+            except ValueError:
+                self.send_html("<main><h1>Invalid bus details</h1></main>", 400)
+                return
+            if (
+                not bus_number or len(bus_number) > 40
+                or not registration_number or len(registration_number) > 40
+                or not driver_name or len(driver_name) > 120
+                or not re.fullmatch(r"[0-9+().\-\s]{6,30}", driver_phone)
+                or not route or len(route) > 200
+                or not 1 <= capacity <= 100
+                or (latitude is not None and (
+                    not math.isfinite(latitude) or not -90 <= latitude <= 90
+                ))
+                or (longitude is not None and (
+                    not math.isfinite(longitude) or not -180 <= longitude <= 180
+                ))
+                or status not in {"Active", "Maintenance", "Inactive"}
+            ):
+                self.send_html("<main><h1>Invalid bus details</h1></main>", 400)
+                return
+            with database_connection(self.database) as db:
+                duplicate_number = db.execute(
+                    "SELECT bus_id FROM buses WHERE LOWER(bus_number)=LOWER(?) "
+                    + ("AND bus_id<>?" if bus_id else ""),
+                    (bus_number, bus_id) if bus_id else (bus_number,),
+                ).fetchone()
+                duplicate_registration = db.execute(
+                    "SELECT bus_id FROM buses WHERE LOWER(registration_number)=LOWER(?) "
+                    + ("AND bus_id<>?" if bus_id else ""),
+                    (registration_number, bus_id) if bus_id else (registration_number,),
+                ).fetchone()
+                if duplicate_number or duplicate_registration:
+                    self.send_html("<main><h1>Duplicate bus details</h1></main>", 409)
+                    return
+                if self.path == "/buses/update":
+                    existing = db.execute(
+                        "SELECT bus_id,latitude,longitude FROM buses WHERE bus_id=?",
+                        (bus_id,),
+                    ).fetchone()
+                    if not existing:
+                        self.send_html("<main><h1>Bus not found</h1></main>", 404)
+                        return
+                    assigned = db.execute(
+                        "SELECT COUNT(*) FROM students WHERE bus_id=?",
+                        (bus_id,),
+                    ).fetchone()[0]
+                    if capacity < assigned:
+                        self.send_html(
+                            "<main><h1>Capacity too low</h1>"
+                            "<p>Capacity cannot be lower than the number of assigned students.</p></main>",
+                            400,
+                        )
+                        return
+                    active_assigned = db.execute(
+                        "SELECT COUNT(*) FROM students "
+                        "WHERE bus_id=? AND status='Active'",
+                        (bus_id,),
+                    ).fetchone()[0]
+                    if status == "Inactive" and active_assigned:
+                        self.send_html(
+                            "<main><h1>Bus still assigned</h1>"
+                            "<p>Reassign or deactivate active students before deactivating this bus.</p></main>",
+                            409,
+                        )
+                        return
+                    latitude = (
+                        latitude if latitude is not None else existing["latitude"]
+                    )
+                    longitude = (
+                        longitude if longitude is not None else existing["longitude"]
+                    )
+                    db.execute(
+                        "UPDATE buses SET bus_number=?,registration_number=?,"
+                        "driver_name=?,driver_phone=?,route=?,capacity=?,"
+                        "latitude=?,longitude=?,status=? WHERE bus_id=?",
+                        (bus_number, registration_number, driver_name, driver_phone,
+                         route, capacity, latitude, longitude, status, bus_id),
+                    )
+                    record_audit(db, user, "updated", "bus", bus_id)
+                else:
+                    latitude = latitude if latitude is not None else 26.9124
+                    longitude = longitude if longitude is not None else 75.7873
+                    bus_id = "bus-" + secrets.token_hex(12)
+                    db.execute(
+                        "INSERT INTO buses "
+                        "(bus_id,bus_number,registration_number,driver_name,driver_phone,"
+                        "route,capacity,latitude,longitude,location_label,status,is_demo) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,0)",
+                        (bus_id, bus_number, registration_number,
+                         driver_name, driver_phone, route, capacity, latitude, longitude,
+                         "SIMULATED", status),
+                    )
+                    record_audit(db, user, "created", "bus", bus_id)
+            self.redirect("/?page=buses")
             return
         if self.path == "/boards/update":
             if user["role"] not in ADMIN_ROLES | {"Technical Team"}:
@@ -4503,18 +5359,20 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                 if not issue:
                     self.send_html("<main><h1>Technical issue not found</h1></main>", 404)
                     return
+                technician_id = user["employee_id"] or "demo-staff-001"
                 db.execute(
                     "UPDATE technical_issues SET status=?,repair_notes=?,technician_id=? "
                     "WHERE issue_id=?",
-                    (status, repair_notes, "demo-staff-001", issue_id),
+                    (status, repair_notes, technician_id, issue_id),
                 )
                 db.execute(
                     "INSERT INTO board_maintenance VALUES (?,?,?,?,?,?,?)",
                     (secrets.token_hex(16), issue["board_id"],
                      datetime.now(timezone.utc).date().isoformat(),
                      f"Status: {status}. {repair_notes}".strip(),
-                     "demo-staff-001", status, issue["is_demo"]),
+                     technician_id, status, issue["is_demo"]),
                 )
+                record_audit(db, user, "updated", "technical_issue", issue_id)
             self.redirect("/?page=issues")
             return
         if self.path in {
@@ -4544,6 +5402,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                     if result.rowcount != 1:
                         self.send_html("<main><h1>Staff member not found</h1></main>", 404)
                         return
+                    record_audit(db, user, "status_updated", "staff", employee_id)
                 self.redirect(
                     "/?page=staff&action=profile&" +
                     urlencode({"id": employee_id}) + "&staff_status=1"
@@ -4570,6 +5429,10 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         if result.rowcount != 1:
                             self.send_html("<main><h1>Teacher assignment not found</h1></main>", 404)
                             return
+                        record_audit(
+                            db, user, "assignment_removed", "staff_assignment",
+                            assignment_id,
+                        )
                     else:
                         section_id = form.get("section_id", [""])[0].strip()
                         subject = form.get("subject", [""])[0].strip()
@@ -4596,16 +5459,20 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                             self.send_html("<main><h1>Teacher assignment already exists</h1></main>", 409)
                             return
                         try:
+                            assignment_id = "assignment-" + secrets.token_hex(12)
                             db.execute(
                                 "INSERT INTO teacher_assignments "
                                 "(assignment_id,employee_id,section_id,subject,is_demo) "
                                 "VALUES (?,?,?,?,0)",
-                                ("assignment-" + secrets.token_hex(12),
-                                 employee_id, section_id, subject),
+                                (assignment_id, employee_id, section_id, subject),
                             )
                         except sqlite3.IntegrityError:
                             self.send_html("<main><h1>Teacher assignment already exists</h1></main>", 409)
                             return
+                        record_audit(
+                            db, user, "assignment_added", "staff_assignment",
+                            assignment_id,
+                        )
                 self.redirect(
                     "/?page=staff&action=profile&" +
                     urlencode({"id": employee_id}) + "&assignment_saved=1"
@@ -4689,6 +5556,10 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                                 (employee_id, category, name, designation, department,
                                  email, phone, joining_date, status),
                             )
+                        record_audit(
+                            db, user, "updated" if existing else "created",
+                            "staff", employee_id,
+                        )
                 except sqlite3.IntegrityError:
                     self.send_html("<main><h1>Duplicate employee ID</h1></main>", 409)
                     return
@@ -4803,6 +5674,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         "UPDATE students SET status='Inactive' WHERE student_id=?",
                         (student_id,),
                     )
+                    record_audit(db, user, "deactivated", "student", student_id)
                 self.redirect("/?page=students&deactivated=1")
                 return
 
@@ -4957,6 +5829,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                              db.execute("SELECT is_demo FROM students WHERE student_id=?", (student_id,))
                              .fetchone()["is_demo"]),
                         )
+                        record_audit(db, user, "updated", "student", student_id)
                         self.redirect("/?page=student&" + urlencode({"id": student_id}) + "&edited=1")
                         return
 
@@ -4979,6 +5852,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         "VALUES (?,?,?,?,0)",
                         (new_student_id, father_name, mother_name, emergency_contact),
                     )
+                    record_audit(db, user, "created", "student", new_student_id)
                 self.redirect("/?page=students&added=1")
             except sqlite3.Error:
                 self.log_error("Student write failed")
@@ -5018,6 +5892,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                 if result.rowcount != 1:
                     self.send_html("<main><h1>Student transport update failed</h1></main>", 500)
                     return
+                record_audit(db, user, "transport_updated", "student", student_id)
             self.redirect(
                 "/?page=student&" + urlencode({"id": student_id}) + "&transport_updated=1"
             )
@@ -5094,6 +5969,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                     "WHERE fee_id=?",
                     (paid_amount, pending_amount, payment_status, fee_id),
                 )
+                record_audit(db, user, "payment_recorded", "payment", payment_id)
             self.redirect(
                 "/?page=student&" + urlencode({"id": student_id}) + "&payment_added=1"
             )
@@ -5178,6 +6054,9 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                     "UPDATE fees SET annual_total=?,pending_amount=?,payment_status=? "
                     "WHERE fee_id=?",
                     (annual_total, pending_amount, payment_status, fee_id),
+                )
+                record_audit(
+                    db, user, "adjusted", "fee_account", fee_id,
                 )
             self.redirect(
                 "/?page=student&" + urlencode({"id": student_id}) + "&fee_adjusted=1"
@@ -5266,6 +6145,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                          db.execute("SELECT is_demo FROM fees WHERE fee_id=?", (fee_id,))
                          .fetchone()["is_demo"]),
                     )
+                    audit_action = "updated"
                 else:
                     new_fee_id = "fee-" + secrets.token_hex(12)
                     db.execute(
@@ -5282,6 +6162,9 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         "(fee_id,fee_base_total,is_demo) VALUES (?,?,?)",
                         (new_fee_id, annual_total, student["is_demo"]),
                     )
+                    fee_id = new_fee_id
+                    audit_action = "created"
+                record_audit(db, user, audit_action, "fee_account", fee_id)
             self.redirect(
                 "/?page=student&" + urlencode({"id": student_id}) + "&fee_updated=1"
             )
@@ -5308,15 +6191,17 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                 if not board:
                     self.send_html("<main><h1>Smart board not found</h1></main>", 404)
                     return
+                issue_id = "issue-" + secrets.token_hex(12)
                 db.execute(
                     "INSERT INTO technical_issues "
                     "(issue_id,classroom_id,board_id,category,description,priority,reporting_user,"
                     "reported_at,technician_id,status,repair_notes,is_demo) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,'Reported','',1)",
-                    (secrets.token_hex(16), board["classroom_id"], board_id, category,
+                    "VALUES (?,?,?,?,?,?,?,?,?,'Reported','',0)",
+                    (issue_id, board["classroom_id"], board_id, category,
                      description, priority, user["role"],
                      datetime.now(timezone.utc).isoformat(), "demo-staff-001"),
                 )
+                record_audit(db, user, "created", "technical_issue", issue_id)
             self.redirect("/?page=issues")
             return
         if self.path == "/reset-demo":
@@ -5335,7 +6220,7 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
             try:
                 with database_connection(self.database) as db:
                     reset_demo(db)
-                self.redirect("/?reset=1")
+                    self.redirect("/?reset=1")
             except sqlite3.Error:
                 self.log_error("Demo data reset failed")
                 self.send_html(_page_start("Reset failed", "dashboard", user) +
@@ -5347,7 +6232,11 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run SCHOOL COMMAND with fictional local demo data.")
-    parser.add_argument("command", nargs="?", choices=("serve", "setup", "verify"), default="serve")
+    parser.add_argument(
+        "command", nargs="?",
+        choices=("serve", "setup", "verify", "backup", "validate-backup"),
+        default="serve",
+    )
     parser.add_argument("--database", type=Path, default=DEFAULT_DATABASE)
     default_host = (
         "0.0.0.0"
@@ -5357,6 +6246,24 @@ def main() -> int:
     parser.add_argument("--host", default=default_host)
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
+
+    if args.command == "backup":
+        try:
+            backup_path = create_database_backup(args.database)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            print(f"Database backup failed: {error}", file=sys.stderr)
+            return 1
+        print(f"Validated database backup created at {backup_path}")
+        return 0
+
+    if args.command == "validate-backup":
+        try:
+            validate_database_backup(args.database)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            print(f"Database backup validation failed: {error}", file=sys.stderr)
+            return 1
+        print(f"Database backup validation passed: {args.database}")
+        return 0
 
     if args.command in ("serve", "setup"):
         startup(args.database)

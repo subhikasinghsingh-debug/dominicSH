@@ -2,3 +2,12 @@ __pycache__/
 *.py[cod]
 /data/
 *.sqlite3
+
+# Local backups and temporary files
+.manual-backup/
+*.sqlite3
+*.sqlite3-journal
+test-output.txt
+test-results.txt
+=
+.vscode/

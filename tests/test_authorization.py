@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import re
 import secrets
@@ -70,9 +72,16 @@ class AuthorizationTests(unittest.TestCase):
             opener = build_opener(
                 ProxyHandler({}), HTTPCookieProcessor(CookieJar())
             )
+            login_page = opener.open(
+                self.base_url + "/login", timeout=10,
+            ).read().decode()
+            login_csrf = re.search(
+                r'name="login_csrf" value="([^"]+)"', login_page,
+            ).group(1)
             login = urlencode({
                 "email": credential["email"],
                 "password": credential["password"],
+                "login_csrf": login_csrf,
             }).encode()
             opener.open(Request(self.base_url + "/login", data=login), timeout=10)
             response = opener.open(self.base_url + "/", timeout=10)
@@ -100,13 +109,19 @@ class AuthorizationTests(unittest.TestCase):
     def db_value(self, query, parameters=()):
         db = connect(self.database)
         try:
-            return db.execute(query, parameters).fetchone()[0]
+            row = db.execute(query, parameters).fetchone()
+            return row[0] if row else None
         finally:
             db.close()
 
     def test_login_page_has_school_branding_accessible_fields_and_generic_error(self):
-        anonymous = build_opener(ProxyHandler({}))
+        anonymous = build_opener(
+            ProxyHandler({}), HTTPCookieProcessor(CookieJar())
+        )
         page = anonymous.open(self.base_url + "/login", timeout=10).read().decode()
+        login_csrf = re.search(
+            r'name="login_csrf" value="([^"]+)"', page,
+        ).group(1)
         self.assertIn('<main class="login-page"', page)
         self.assertIn(
             'background-image:url("/static/images/school-logo.jpg")', page
@@ -151,6 +166,7 @@ class AuthorizationTests(unittest.TestCase):
         invalid_login = urlencode({
             "email": "not-an-account@example.test",
             "password": "invalid-password",
+            "login_csrf": login_csrf,
         }).encode()
         with self.assertRaises(HTTPError) as response:
             anonymous.open(
@@ -167,9 +183,16 @@ class AuthorizationTests(unittest.TestCase):
         opener = build_opener(
             ProxyHandler({}), HTTPCookieProcessor(CookieJar())
         )
+        login_page = opener.open(
+            self.base_url + "/login", timeout=10,
+        ).read().decode()
+        login_csrf = re.search(
+            r'name="login_csrf" value="([^"]+)"', login_page,
+        ).group(1)
         login = urlencode({
             "email": credential["email"],
             "password": credential["password"],
+            "login_csrf": login_csrf,
         }).encode()
         response = opener.open(
             Request(self.base_url + "/login", data=login), timeout=10
@@ -178,6 +201,61 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(response.geturl(), self.base_url + "/")
         self.assertIn("<h1>School overview</h1>", response.read().decode())
+
+    def test_login_requires_csrf_token_and_throttles_repeated_failures(self):
+        anonymous = build_opener(
+            ProxyHandler({}), HTTPCookieProcessor(CookieJar()),
+        )
+        login_page = anonymous.open(
+            self.base_url + "/login", timeout=10,
+        ).read().decode()
+        missing_token = urlencode({
+            "email": "csrf-check@example.test",
+            "password": "not-a-valid-password",
+        }).encode()
+        with self.assertRaises(HTTPError) as rejected:
+            anonymous.open(
+                Request(self.base_url + "/login", data=missing_token), timeout=10,
+            )
+        self.assertEqual(rejected.exception.code, 403)
+
+        throttle_client = build_opener(
+            ProxyHandler({}), HTTPCookieProcessor(CookieJar()),
+        )
+        throttle_user = "throttle-" + secrets.token_hex(6) + "@example.test"
+        throttle_page = throttle_client.open(
+            self.base_url + "/login", timeout=10,
+        ).read().decode()
+        token = re.search(
+            r'name="login_csrf" value="([^"]+)"', throttle_page,
+        ).group(1)
+        for _ in range(app.LOGIN_ATTEMPT_LIMIT):
+            payload = urlencode({
+                "email": throttle_user,
+                "password": "invalid",
+                "login_csrf": token,
+            }).encode()
+            with self.assertRaises(HTTPError) as failure:
+                throttle_client.open(
+                    Request(self.base_url + "/login", data=payload), timeout=10,
+                )
+            self.assertEqual(failure.exception.code, 401)
+            throttle_page = failure.exception.read().decode()
+            token = re.search(
+                r'name="login_csrf" value="([^"]+)"', throttle_page,
+            ).group(1)
+
+        payload = urlencode({
+            "email": throttle_user,
+            "password": "invalid",
+            "login_csrf": token,
+        }).encode()
+        with self.assertRaises(HTTPError) as limited:
+            throttle_client.open(
+                Request(self.base_url + "/login", data=payload), timeout=10,
+            )
+        self.assertEqual(limited.exception.code, 429)
+        self.assertGreater(int(limited.exception.headers["Retry-After"]), 0)
 
     def test_authenticated_root_url_defaults_to_dashboard(self):
         status, page = self.request("Director", "/")
@@ -315,9 +393,16 @@ class AuthorizationTests(unittest.TestCase):
             db.close()
 
         fresh_client = build_opener(HTTPCookieProcessor(CookieJar()))
+        login_page = fresh_client.open(
+            self.base_url + "/login", timeout=10,
+        ).read().decode()
+        login_csrf = re.search(
+            r'name="login_csrf" value="([^"]+)"', login_page,
+        ).group(1)
         login = urlencode({
             "username": new_username,
             "password": new_password,
+            "login_csrf": login_csrf,
         }).encode()
         fresh_client.open(
             Request(self.base_url + "/login", data=login), timeout=10
@@ -1101,6 +1186,58 @@ class AuthorizationTests(unittest.TestCase):
         )
         self.assertEqual(status, 403)
 
+    def test_student_profile_attendance_is_limited_to_authorized_roles(self):
+        db = connect(self.database)
+        try:
+            subject_attendance = db.execute(
+                "SELECT attendance_date FROM attendance "
+                "WHERE student_id='demo-student-0009' "
+                "ORDER BY attendance_date DESC"
+            ).fetchall()
+            parent_attendance = db.execute(
+                "SELECT attendance_date FROM attendance "
+                "WHERE student_id='demo-student-0001' "
+                "ORDER BY attendance_date DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            db.close()
+
+        self.assertGreater(len(subject_attendance), 0)
+        self.assertIsNotNone(parent_attendance)
+        parent_date = parent_attendance["attendance_date"]
+
+        status, subject_profile = self.request(
+            "Subject Teacher", "/?page=student&id=demo-student-0009"
+        )
+        self.assertEqual(status, 200)
+        self.assertIn("Academic information", subject_profile)
+        for restricted_content in (
+            "Attendance summary:",
+            "Attendance history",
+            "Attendance rate",
+            "days recorded",
+        ):
+            self.assertNotIn(restricted_content, subject_profile)
+        for record in subject_attendance:
+            self.assertNotIn(record["attendance_date"], subject_profile)
+
+        status, denied_profile = self.request(
+            "Subject Teacher", "/?page=student&id=demo-student-0001"
+        )
+        self.assertEqual(status, 403)
+        self.assertNotIn(parent_date, denied_profile)
+
+        for role in ("Class Teacher", "Parent", "Director", "Principal"):
+            with self.subTest(role=role):
+                status, profile = self.request(
+                    role, "/?page=student&id=demo-student-0001"
+                )
+                self.assertEqual(status, 200)
+                self.assertIn("Attendance summary:", profile)
+                self.assertIn("Attendance history", profile)
+                self.assertIn("Attendance rate", profile)
+                self.assertIn(parent_date, profile)
+
     def test_inactive_students_are_not_available_for_attendance(self):
         db = connect(self.database)
         db.execute(
@@ -1583,9 +1720,16 @@ class AuthorizationTests(unittest.TestCase):
              "description": "Reported by authorization test", "priority": "Low"},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(
-            self.db_value("SELECT COUNT(*) FROM technical_issues WHERE is_demo=1"),
+        self.assertGreaterEqual(
+            self.db_value("SELECT COUNT(*) FROM technical_issues"),
             count_before + 1,
+        )
+        self.assertEqual(
+            self.db_value(
+                "SELECT COUNT(*) FROM technical_issues "
+                "WHERE category='Connectivity' AND is_demo=0"
+            ),
+            1,
         )
         status, _ = self.request(
             "Parent", "/issues/update",
@@ -1831,6 +1975,274 @@ class AuthorizationTests(unittest.TestCase):
                     self.assertEqual(status, 200)
                     self.assertNotIn("Create class section", classes_page)
                     self.assertNotIn("Class and section administration", classes_page)
+
+    def test_operational_add_and_update_workflows_persist(self):
+        status, bus_page = self.request("Director", "/?page=buses")
+        self.assertEqual(status, 200)
+        self.assertIn("Register bus", bus_page)
+
+        bus_number = "BUS-SPRINT4-" + secrets.token_hex(3)
+        registration = "RJ14-SPRINT4-" + secrets.token_hex(3)
+        status, _ = self.request("Director", "/buses/add", {
+            "bus_number": bus_number,
+            "registration_number": registration,
+            "driver_name": "Sprint Four Driver",
+            "driver_phone": "+91-90000-44444",
+            "route": "Sprint Four Route",
+            "capacity": "35",
+            "latitude": "26.9124",
+            "longitude": "75.7873",
+            "status": "Active",
+        })
+        self.assertEqual(status, 200)
+        bus_id = self.db_value(
+            "SELECT bus_id FROM buses WHERE bus_number=?", (bus_number.upper(),)
+        )
+        self.assertIsNotNone(bus_id)
+        self.assertEqual(
+            self.db_value(
+                "SELECT is_demo FROM buses WHERE bus_id=?", (bus_id,)
+            ),
+            0,
+        )
+        status, _ = self.request("Director", "/buses/update", {
+            "bus_id": bus_id,
+            "bus_number": bus_number,
+            "registration_number": registration,
+            "driver_name": "Sprint Four Driver Updated",
+            "driver_phone": "+91-90000-44445",
+            "route": "Sprint Four Route Updated",
+            "capacity": "40",
+            "latitude": "27.125",
+            "longitude": "76.25",
+            "status": "Maintenance",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.db_value(
+                "SELECT route || ':' || status FROM buses WHERE bus_id=?", (bus_id,)
+            ),
+            "Sprint Four Route Updated:Maintenance",
+        )
+        self.assertEqual(
+            self.db_value(
+                "SELECT latitude || ':' || longitude FROM buses WHERE bus_id=?",
+                (bus_id,),
+            ),
+            "27.125:76.25",
+        )
+        db = connect(self.database)
+        original_bus_id = db.execute(
+            "SELECT bus_id FROM students WHERE student_id='demo-student-0001'"
+        ).fetchone()[0]
+        db.execute(
+            "UPDATE students SET bus_id=? WHERE student_id='demo-student-0001'",
+            (bus_id,),
+        )
+        db.commit()
+        db.close()
+        try:
+            status, student_profile = self.request(
+                "Parent", "/?page=student&id=demo-student-0001",
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("Sprint Four Route Updated", student_profile)
+            self.assertIn("Bus status:</strong> Maintenance", student_profile)
+            status, _ = self.request("Director", "/buses/update", {
+                "bus_id": bus_id,
+                "bus_number": bus_number,
+                "registration_number": registration,
+                "driver_name": "Sprint Four Driver Updated",
+                "driver_phone": "+91-90000-44445",
+                "route": "Sprint Four Route Updated",
+                "capacity": "40",
+                "status": "Inactive",
+            })
+            self.assertEqual(status, 409)
+            self.assertEqual(
+                self.db_value(
+                    "SELECT status FROM buses WHERE bus_id=?", (bus_id,),
+                ),
+                "Maintenance",
+            )
+        finally:
+            db = connect(self.database)
+            db.execute(
+                "UPDATE students SET bus_id=? WHERE student_id='demo-student-0001'",
+                (original_bus_id,),
+            )
+            db.commit()
+            db.close()
+
+        status, academics_page = self.request("Director", "/?page=academics")
+        self.assertEqual(status, 200)
+        self.assertIn("Enter examination mark", academics_page)
+        status, _ = self.request("Director", "/academics/add", {
+            "student_id": "demo-student-0001",
+            "examination_name": "Sprint 4 Test",
+            "subject": "Mathematics",
+            "marks": "82",
+            "maximum_marks": "100",
+        })
+        self.assertEqual(status, 200)
+        exam = self.db_value(
+            "SELECT marks_obtained || ':' || grade FROM examinations "
+            "WHERE examination_name='Sprint 4 Test'"
+        )
+        self.assertEqual(exam, "82:A")
+        status, _ = self.request("Director", "/academics/add", {
+            "student_id": "demo-student-0001",
+            "examination_name": "Sprint 4 Test",
+            "subject": "Mathematics",
+            "marks": "83",
+            "maximum_marks": "100",
+        })
+        self.assertEqual(status, 409)
+        exam_id = self.db_value(
+            "SELECT exam_id FROM examinations WHERE examination_name='Sprint 4 Test'"
+        )
+        status, _ = self.request("Director", "/academics/update", {
+            "exam_id": exam_id,
+            "examination_name": "Sprint 4 Updated",
+            "subject": "Mathematics",
+            "marks": "89",
+            "maximum_marks": "100",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.db_value(
+                "SELECT examination_name || ':' || marks_obtained || ':' || grade "
+                "FROM examinations WHERE exam_id=?",
+                (exam_id,),
+            ),
+            "Sprint 4 Updated:89:A",
+        )
+        self.assertEqual(
+            self.request("Parent", "/academics/delete", {"exam_id": exam_id})[0],
+            403,
+        )
+        self.assertEqual(
+            self.request("Director", "/academics/delete", {"exam_id": exam_id})[0],
+            200,
+        )
+        self.assertIsNone(
+            self.db_value(
+                "SELECT exam_id FROM examinations WHERE exam_id=?", (exam_id,),
+            )
+        )
+
+        status, attendance_page = self.request("Director", "/?page=attendance")
+        self.assertEqual(status, 200)
+        self.assertIn("Leave", attendance_page)
+        status, _ = self.request("Director", "/attendance/update", {
+            "student_id": "demo-student-0001",
+            "attendance_date": "2099-12-01",
+            "status": "Leave",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            self.db_value(
+                "SELECT status FROM attendance "
+                "WHERE student_id='demo-student-0001' AND attendance_date='2099-12-01'"
+            ),
+            "Leave",
+        )
+
+        status, _ = self.request("Technical Team", "/issues/report", {
+            "board_id": "demo-board-001",
+            "category": "Sprint 4 issue",
+            "description": "Regression test issue",
+            "priority": "Medium",
+        })
+        self.assertEqual(status, 200)
+        issue = self.db_value(
+            "SELECT is_demo FROM technical_issues "
+            "WHERE category='Sprint 4 issue'"
+        )
+        self.assertEqual(issue, 0)
+
+    def test_pagination_covers_large_tables_and_preserves_filters(self):
+        for page in ("students", "staff", "attendance", "payments"):
+            with self.subTest(page=page):
+                status, content = self.request(
+                    "Director",
+                    f"/?page={page}&p=2&page_size=25"
+                    + ("&status=Active" if page == "students" else ""),
+                )
+                self.assertEqual(status, 200)
+                self.assertIn("Page 2 of", content)
+                self.assertIn("Rows per page", content)
+                self.assertIn("of ", content)
+                if page == "students":
+                    self.assertIn("status=Active", content)
+
+    def test_report_cards_weight_marks_by_maximum_and_keep_session_scope(self):
+        student_id = "demo-student-0001"
+        section_id = self.db_value(
+            "SELECT section_id FROM students WHERE student_id=?", (student_id,),
+        )
+        db = connect(self.database)
+        db.executemany(
+            "INSERT INTO examinations "
+            "(exam_id,examination_name,subject,section_id,student_id,marks_obtained,"
+            "maximum_marks,grade,academic_session,is_demo) "
+            "VALUES (?,?,?,?,?,?,?,?,?,0)",
+            [
+                ("weighted-result-1", "Weighted Result", "Mathematics",
+                 section_id, student_id, 1, 10, "D", "2099-2100"),
+                ("weighted-result-2", "Weighted Result", "Science",
+                 section_id, student_id, 900, 1000, "A", "2099-2100"),
+            ],
+        )
+        db.commit()
+        db.close()
+        try:
+            status, report_page = self.request(
+                "Director",
+                "/?page=reports&q=Aarav",
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("89.2", report_page)
+            self.assertIn("2099-2100", report_page)
+            status, report_csv = self.request("Director", "/export/reports")
+            self.assertEqual(status, 200)
+            rows = list(csv.reader(io.StringIO(report_csv.lstrip("\ufeff"))))
+            weighted = next(
+                row for row in rows
+                if row[0] == "Aarav Sharma" and row[4] == "2099-2100"
+            )
+            self.assertEqual(weighted[5:8], ["2", "89.2", "B"])
+        finally:
+            db = connect(self.database)
+            db.execute(
+                "DELETE FROM examinations WHERE exam_id IN "
+                "('weighted-result-1','weighted-result-2')"
+            )
+            db.commit()
+            db.close()
+
+    def test_audit_history_and_validated_backups_are_admin_only(self):
+        for path in (
+            "/audit",
+            "/backups",
+            "/backups/download?name=school-command-20260101T000000Z-00000000.sqlite3",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.request("Parent", path)[0], 403)
+
+        before = self.db_value("SELECT COUNT(*) FROM students")
+        status, _ = self.request("Director", "/backups/create", {})
+        self.assertEqual(status, 200)
+        backups = app.backup_files(self.database)
+        self.assertEqual(len(backups), 1)
+        app.validate_database_backup(backups[0])
+        self.assertEqual(self.db_value("SELECT COUNT(*) FROM students"), before)
+
+        audit_page_status, audit_page = self.request("Director", "/audit")
+        self.assertEqual(audit_page_status, 200)
+        self.assertIn("database_backup", audit_page)
+        self.assertIn("created", audit_page)
+        self.assertNotIn(self.credentials["Director"]["password"], audit_page)
 
 
 if __name__ == "__main__":

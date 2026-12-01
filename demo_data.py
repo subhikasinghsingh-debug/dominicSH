@@ -12,6 +12,7 @@ from pathlib import Path
 
 ACADEMIC_SESSION = "2026-27"
 PASSWORD_ITERATIONS = 310_000
+SCHEMA_VERSION = 1
 DEMO_DATA_TABLES = (
     "employees", "buses", "class_sections", "students", "teacher_assignments",
     "attendance", "fees", "fee_payments", "fee_adjustments", "classrooms", "smart_boards",
@@ -234,6 +235,15 @@ CREATE TABLE IF NOT EXISTS app_sessions (
     csrf_token TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit_events (
+    audit_id TEXT PRIMARY KEY,
+    actor_id TEXT NOT NULL,
+    actor_role TEXT NOT NULL,
+    action TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(attendance_date);
 CREATE INDEX IF NOT EXISTS idx_students_section ON students(section_id);
 CREATE INDEX IF NOT EXISTS idx_issues_status ON technical_issues(status);
@@ -245,6 +255,37 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_receipt_scope ON fee_payments(rece
 CREATE UNIQUE INDEX IF NOT EXISTS idx_classroom_room_scope ON classrooms(room_number,is_demo);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_student_admission_global ON students(admission_number COLLATE NOCASE);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_payment_receipt_global ON fee_payments(receipt_number COLLATE NOCASE);
+CREATE TRIGGER IF NOT EXISTS prevent_duplicate_exam_record_insert
+BEFORE INSERT ON examinations
+WHEN EXISTS (
+    SELECT 1 FROM examinations e
+    WHERE e.student_id=NEW.student_id
+      AND LOWER(TRIM(e.examination_name))=LOWER(TRIM(NEW.examination_name))
+      AND LOWER(TRIM(e.subject))=LOWER(TRIM(NEW.subject))
+      AND LOWER(TRIM(e.academic_session))=LOWER(TRIM(NEW.academic_session))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'duplicate examination record');
+END;
+CREATE TRIGGER IF NOT EXISTS prevent_duplicate_exam_record_update
+BEFORE UPDATE OF examination_name,subject,academic_session,student_id
+ON examinations
+WHEN EXISTS (
+    SELECT 1 FROM examinations e
+    WHERE e.exam_id<>NEW.exam_id
+      AND e.student_id=NEW.student_id
+      AND LOWER(TRIM(e.examination_name))=LOWER(TRIM(NEW.examination_name))
+      AND LOWER(TRIM(e.subject))=LOWER(TRIM(NEW.subject))
+      AND LOWER(TRIM(e.academic_session))=LOWER(TRIM(NEW.academic_session))
+)
+AND (
+    LOWER(TRIM(OLD.examination_name))<>LOWER(TRIM(NEW.examination_name))
+    OR LOWER(TRIM(OLD.subject))<>LOWER(TRIM(NEW.subject))
+    OR LOWER(TRIM(OLD.academic_session))<>LOWER(TRIM(NEW.academic_session))
+)
+BEGIN
+    SELECT RAISE(ABORT, 'duplicate examination record');
+END;
 """
 
 FIRST_NAMES = [
@@ -293,6 +334,42 @@ def connect(database: str | Path) -> sqlite3.Connection:
     db.execute("PRAGMA foreign_keys = ON")
     db.execute("PRAGMA busy_timeout = 5000")
     return db
+
+
+def _backup_before_schema_upgrade(db: sqlite3.Connection) -> None:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version >= SCHEMA_VERSION:
+        return
+    database_file = db.execute("PRAGMA database_list").fetchone()[2]
+    if not database_file:
+        return
+    database = Path(database_file)
+    if not database.is_file() or database.stat().st_size == 0:
+        return
+    db.commit()
+    backup_dir = database.parent / "backups"
+    backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    backup_dir.chmod(0o700)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_path = backup_dir / (
+        f"school-command-{timestamp}-{secrets.token_hex(4)}.sqlite3"
+    )
+    backup_path.touch(mode=0o600, exist_ok=False)
+    backup_path.chmod(0o600)
+    try:
+        with sqlite3.connect(str(backup_path)) as backup:
+            db.backup(backup)
+            integrity = backup.execute("PRAGMA integrity_check").fetchone()[0]
+            foreign_key_errors = backup.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
+            if integrity != "ok" or foreign_key_errors:
+                raise sqlite3.DatabaseError(
+                    "Pre-migration backup failed integrity or foreign-key validation"
+                )
+    except (OSError, sqlite3.Error):
+        backup_path.unlink(missing_ok=True)
+        raise
 
 
 def school_days(end: date, count: int) -> list[date]:
@@ -374,7 +451,7 @@ def _provision_demo_users(
         ("teacher", "teacher.demo@schoolcommand.local", "Class Teacher", None, "demo-teacher-001"),
         ("subject", "subject.demo@schoolcommand.local", "Subject Teacher", None, "demo-teacher-002"),
         ("parent", "parent.demo@schoolcommand.local", "Parent", "demo-student-0001", None),
-        ("technical", "technical.demo@schoolcommand.local", "Technical Team", None, None),
+        ("technical", "technical.demo@schoolcommand.local", "Technical Team", None, "demo-staff-001"),
     ]
     for user_id, email, role, student_id, employee_id in user_specs:
         stable_user_id = f"demo-user-{user_id}"
@@ -443,6 +520,7 @@ def _grade(marks: int, maximum: int) -> str:
 
 def seed_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[str, str]]:
     """Seed once when no demo records exist; return any newly generated logins."""
+    _backup_before_schema_upgrade(db)
     db.executescript(SCHEMA)
     _ensure_access_schema(db)
     db.commit()
@@ -452,6 +530,7 @@ def seed_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[st
         for table in DEMO_DATA_TABLES
     ):
         _provision_demo_users(db, credential_output)
+        db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         db.commit()
         return credential_output
 
@@ -725,8 +804,10 @@ def seed_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[st
 
 def reset_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[str, str]]:
     """Replace only demo-owned records; real school rows are never targeted."""
+    _backup_before_schema_upgrade(db)
     db.executescript(SCHEMA)
     _ensure_access_schema(db)
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     db.commit()
     db.execute("BEGIN")
     try:

@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 from demo_data import connect, reset_demo, seed_demo
-from app import verify_database
+from app import backup_files, ensure_database, validate_database_backup, verify_database
 
 
 class DemoDataTests(unittest.TestCase):
@@ -146,6 +146,72 @@ class DemoDataTests(unittest.TestCase):
         self.db.execute("DELETE FROM attendance WHERE student_id='demo-student-0240'")
         self.db.commit()
         self.assertTrue(any("students" in error for error in verify_database(self.database)))
+
+    def test_existing_database_is_backed_up_before_schema_upgrade(self):
+        self.db.execute(
+            "INSERT INTO employees VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("migration-real-employee", "staff", "Migration Record", "Clerk",
+             "Office", "migration@example.test", "+91-90000-00001",
+             "2020-01-01", "Active", "", "", 0),
+        )
+        self.db.execute("PRAGMA user_version = 0")
+        self.db.commit()
+
+        ensure_database(self.database)
+
+        backups = backup_files(self.database)
+        self.assertEqual(len(backups), 1)
+        validate_database_backup(backups[0])
+        self.assertEqual(
+            self.db.execute(
+                "SELECT name FROM employees WHERE employee_id='migration-real-employee'"
+            ).fetchone()[0],
+            "Migration Record",
+        )
+        backup = connect(backups[0])
+        try:
+            self.assertEqual(
+                backup.execute(
+                    "SELECT name FROM employees "
+                    "WHERE employee_id='migration-real-employee'"
+                ).fetchone()[0],
+                "Migration Record",
+            )
+        finally:
+            backup.close()
+        self.assertEqual(
+            self.db.execute("PRAGMA user_version").fetchone()[0], 1,
+        )
+
+    def test_direct_seed_backs_up_before_schema_upgrade(self):
+        self.db.execute(
+            "INSERT INTO employees VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("direct-migration-employee", "staff", "Preserved Record", "Clerk",
+             "Office", "direct@example.test", "+91-90000-00002",
+             "2020-01-01", "Active", "", "", 0),
+        )
+        self.db.execute("PRAGMA user_version = 0")
+        self.db.commit()
+
+        seed_demo(self.db)
+
+        backups = backup_files(self.database)
+        self.assertEqual(len(backups), 1)
+        validate_database_backup(backups[0])
+        backup = connect(backups[0])
+        try:
+            self.assertEqual(
+                backup.execute(
+                    "SELECT name FROM employees "
+                    "WHERE employee_id='direct-migration-employee'"
+                ).fetchone()[0],
+                "Preserved Record",
+            )
+        finally:
+            backup.close()
+        self.assertEqual(
+            self.db.execute("PRAGMA user_version").fetchone()[0], 1,
+        )
 
 
 if __name__ == "__main__":

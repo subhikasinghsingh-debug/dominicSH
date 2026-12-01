@@ -71,11 +71,45 @@ deleted by a demo-data reset.
 From a student profile, administrators can edit personal, class, contact, and status
 details; adjust fee category, total, and due date; and assign, change, or remove a
 bus assignment. Fee edits preserve recorded payments and recalculate the balance.
+Administrators can edit bus details and simulated coordinates, and cannot deactivate
+a bus while an active student remains assigned to it. Transport assignments and bus
+status remain visible in student profiles. Examination records support mark and
+detail edits, validated maximum marks, duplicate prevention, and administrator-only
+deletion when no related records prevent it. Report-card summaries are weighted by
+total marks over total possible marks and separated by academic session.
 
-Phase 2 operational features include:
+Student, staff, attendance, and payment tables use server-side pagination with
+25/50/100-row page sizes. Page links retain the active search and filters and show
+the current page and total matching records.
 
-- adding attendance records for active, accessible students and updating existing
-  attendance history for accessible students;
+Directors and Principals can open **Audit history** and **Database backups** from
+the dashboard. Audit history records the actor, action, record type/reference, and
+UTC timestamp for student, staff, fee, payment, attendance, bus, examination, and
+technical-issue changes. It excludes field values, passwords, session tokens, and
+other credentials. Backups use SQLite's online backup API, receive unique names,
+and are validated for database integrity and foreign-key violations before they
+become downloadable. Backup files and their directory are restricted to the local
+account where supported by the operating system.
+
+Sprint 3 attendance management includes:
+
+- class- and section-based daily attendance registers for authorized principals,
+  directors, and class teachers, with mark-all-present and individual corrections;
+- duplicate-safe attendance edits, date-wise summaries, absent-student filters, and
+  student history with date ranges and overall attendance percentages;
+- attendance writes restricted server-side to administrators and class teachers'
+  assigned homeroom sections; parents can view only linked students, and subject
+  teachers retain the existing absence of attendance-module permission;
+
+Sprint 3B attendance reporting includes:
+
+- student-, class-, section-, and date-wise summaries based on recorded attendance;
+- monthly summaries and low-attendance alerts with configurable thresholds;
+- filtered CSV exports restricted to administrators and class teachers' assigned
+  sections; parent reports remain limited to linked children.
+
+Other Phase 2 operational features include:
+
 - recording fee payments and recalculating fee balances;
 - updating smart-board status and technical issue workflows;
 - creating announcements and marking visible announcements as read;
@@ -91,7 +125,10 @@ Technical Team accounts can access only smart boards and technical issues. The
 server checks module access and record scope on every page and write request; hidden
 navigation links are not the authorization boundary. Unknown roles receive no
 module access. Sessions use opaque, hashed tokens, expire after 12 hours, and
-require CSRF tokens for state-changing requests.
+require CSRF tokens for sign-in and other state-changing requests. Signing out
+invalidates the server-side session. Failed sign-ins are limited to five attempts
+per account-and-client-address pair in a rolling five-minute window; this throttle
+is held in process memory and resets when the server restarts.
 
 ## Reset and verification
 
@@ -110,11 +147,34 @@ python -m unittest discover -s tests -v
 
 Verification checks minimum record counts, the 30-school-day attendance coverage,
 student fee coverage, duplicate identifiers, and SQLite foreign keys. The tests
-also exercise role-specific pages, record-level URL and write authorization,
-student edits, fee balance and payment-history preservation, transport assignment,
-restricted dashboards, and technical issue workflows. A separate database can be
-selected with `--database /path/to/school.sqlite3` for setup, run, and verification
-commands.
+also exercise attendance marking, editing, date and history views, duplicate
+prevention, role-specific access, record-level authorization, student edits, fee
+balance and payment-history preservation, transport assignment, restricted
+dashboards, and technical issue workflows. A separate database can be selected
+with `--database /path/to/school.sqlite3` for setup, run, and verification commands.
 
 The generated database is local runtime data and is intentionally excluded from
 version control.
+
+## Database backups and restoration
+
+Administrators can create and download backups in the application, or use these
+commands with the selected active database:
+
+```sh
+python app.py backup --database /path/to/school_command.sqlite3
+python app.py validate-backup --database /path/to/backups/school-command-....sqlite3
+```
+
+Backups are written to a sibling `backups/` directory with a fresh name; an
+existing backup or the active database is never overwritten. Startup also creates
+a validated backup before upgrading a database whose schema version predates the
+current version.
+
+To restore, stop the server first. Validate the selected backup, create a separate
+rollback backup of the current active database, then copy the chosen backup to a
+new candidate path and validate that candidate. Only after explicit operator
+confirmation should the candidate replace the active database file. The application
+does not provide an automatic restore/overwrite action. A backup is a complete
+SQLite snapshot, so restoring it preserves its real and demo records together;
+restoring an older snapshot also rolls back changes made after that snapshot.
