@@ -34,6 +34,43 @@ to keep it as-is. Usernames must be 3–64 letters, numbers, dots, underscores, 
 salted PBKDF2 hashes, never as plain text. This page is available only to Directors
 and Principals and requires a valid signed-in session and CSRF token.
 
+### Verified Director email enrollment
+
+The additive schema migration adds `registered_email` and its verification timestamp
+without changing the login identifier, password hash, role, or sessions. An operator
+can request an OTP for the existing account selected by its `Director` role:
+
+```sh
+python app.py enroll-director-email \
+  --email director@example.com \
+  --database /path/to/school_command.sqlite3
+python app.py verify-director-email \
+  --database /path/to/school_command.sqlite3
+```
+
+The enrollment command saves the address as pending and sends a 6-digit OTP. It never
+marks the address verified from configuration or command input alone. Enter the OTP
+only at the hidden prompt from the second command; codes expire after 10 minutes and
+are limited to five attempts. A unique database index and an account-collision check
+prevent associating the address with another account. This process does not change
+login credentials, implement Google sign-in, or provide password reset.
+
+Configure these deployment variables before requesting the OTP:
+
+- `SCHOOL_COMMAND_ENROLLMENT_HMAC_KEY_FILE`: secret-file path containing a random
+  key of at least 32 characters (or `SCHOOL_COMMAND_ENROLLMENT_HMAC_KEY` supplied by
+  the deployment secret manager). The OTP digest is keyed with this value.
+- `SCHOOL_COMMAND_SMTP_HOST` and `SCHOOL_COMMAND_SMTP_FROM`.
+- `SCHOOL_COMMAND_SMTP_PORT`: optional SMTP port, default `587`. STARTTLS is required.
+- `SCHOOL_COMMAND_SMTP_USERNAME` and, when authenticating,
+  `SCHOOL_COMMAND_SMTP_PASSWORD_FILE` (or `SCHOOL_COMMAND_SMTP_PASSWORD` supplied by
+  the deployment secret manager).
+
+Keep key and SMTP password values in the deployment secret manager or protected
+secret files; never put them in source, logs, command-line arguments, or Git. The
+enrollment process does not log the OTP. A failed SMTP send leaves the email
+unverified and removes that attempt's challenge so the operator can retry.
+
 Outside Codespaces, open <http://127.0.0.1:8000>. In Codespaces, use the forwarded
 port URL shown in the **Ports** tab. Sign in using the configured username and
 password for any Director, Principal, Class Teacher, Subject Teacher, Parent, or

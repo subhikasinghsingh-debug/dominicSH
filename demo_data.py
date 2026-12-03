@@ -12,13 +12,21 @@ from pathlib import Path
 
 ACADEMIC_SESSION = "2026-27"
 PASSWORD_ITERATIONS = 310_000
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 GRADE_THRESHOLDS = ((90, "A+"), (80, "B"), (70, "C"), (60, "D"))
 DEMO_DATA_TABLES = (
     "employees", "buses", "class_sections", "students", "teacher_assignments",
     "attendance", "fees", "fee_payments", "fee_adjustments", "classrooms", "smart_boards",
     "board_maintenance", "technical_issues", "announcements",
     "announcement_reads", "examinations",
+)
+DEMO_USER_SPECS = (
+    ("director", "director.demo@schoolcommand.local", "Director", None, None),
+    ("principal", "principal.demo@schoolcommand.local", "Principal", None, None),
+    ("teacher", "teacher.demo@schoolcommand.local", "Class Teacher", None, "demo-teacher-001"),
+    ("subject", "subject.demo@schoolcommand.local", "Subject Teacher", None, "demo-teacher-002"),
+    ("parent", "parent.demo@schoolcommand.local", "Parent", "demo-student-0001", None),
+    ("technical", "technical.demo@schoolcommand.local", "Technical Team", None, "demo-staff-001"),
 )
 
 SCHEMA = """
@@ -196,6 +204,8 @@ CREATE TABLE IF NOT EXISTS announcements (
 CREATE TABLE IF NOT EXISTS demo_users (
     user_id TEXT PRIMARY KEY,
     email TEXT NOT NULL UNIQUE,
+    registered_email TEXT,
+    registered_email_verified_at TEXT,
     role TEXT NOT NULL,
     password_salt TEXT NOT NULL,
     password_hash TEXT NOT NULL,
@@ -235,6 +245,13 @@ CREATE TABLE IF NOT EXISTS app_sessions (
     user_id TEXT NOT NULL REFERENCES demo_users(user_id),
     csrf_token TEXT NOT NULL,
     expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS director_email_enrollment_challenges (
+    user_id TEXT PRIMARY KEY REFERENCES demo_users(user_id) ON DELETE CASCADE,
+    otp_digest TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS audit_events (
     audit_id TEXT PRIMARY KEY,
@@ -481,19 +498,58 @@ def _ensure_access_schema(db: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_email_enrollment_schema(db: sqlite3.Connection) -> None:
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(demo_users)")}
+    if "registered_email" not in columns:
+        db.execute("ALTER TABLE demo_users ADD COLUMN registered_email TEXT")
+    if "registered_email_verified_at" not in columns:
+        db.execute(
+            "ALTER TABLE demo_users ADD COLUMN registered_email_verified_at TEXT"
+        )
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_demo_users_registered_email "
+        "ON demo_users(lower(registered_email)) "
+        "WHERE registered_email IS NOT NULL"
+    )
+    db.executescript(
+        "CREATE TRIGGER IF NOT EXISTS prevent_registered_email_login_collision_insert "
+        "BEFORE INSERT ON demo_users "
+        "WHEN NEW.registered_email IS NOT NULL AND EXISTS ("
+        "SELECT 1 FROM demo_users u WHERE "
+        "lower(u.email)=lower(NEW.registered_email) OR "
+        "lower(u.registered_email)=lower(NEW.registered_email)) "
+        "BEGIN SELECT RAISE(ABORT, 'registered email already associated'); END;"
+        "CREATE TRIGGER IF NOT EXISTS prevent_registered_email_login_collision_update "
+        "BEFORE UPDATE OF registered_email ON demo_users "
+        "WHEN NEW.registered_email IS NOT NULL AND EXISTS ("
+        "SELECT 1 FROM demo_users u WHERE u.user_id<>NEW.user_id AND "
+        "(lower(u.email)=lower(NEW.registered_email) OR "
+        "lower(u.registered_email)=lower(NEW.registered_email))) "
+        "BEGIN SELECT RAISE(ABORT, 'registered email already associated'); END;"
+        "CREATE TRIGGER IF NOT EXISTS prevent_login_registered_email_collision "
+        "BEFORE UPDATE OF email ON demo_users "
+        "WHEN EXISTS ("
+        "SELECT 1 FROM demo_users u WHERE u.user_id<>NEW.user_id AND "
+        "lower(u.registered_email)=lower(NEW.email)) "
+        "BEGIN SELECT RAISE(ABORT, 'login identifier reserved as registered email'); END;"
+    )
+
+
+def migrate_database(db: sqlite3.Connection) -> None:
+    """Apply additive schema changes without seeding or updating account records."""
+    _backup_before_schema_upgrade(db)
+    db.executescript(SCHEMA)
+    _ensure_access_schema(db)
+    _ensure_email_enrollment_schema(db)
+    db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    db.commit()
+
+
 def _provision_demo_users(
     db: sqlite3.Connection, credential_output: list[dict[str, str]]
 ) -> None:
     configured_password = configured_demo_password()
-    user_specs = [
-        ("director", "director.demo@schoolcommand.local", "Director", None, None),
-        ("principal", "principal.demo@schoolcommand.local", "Principal", None, None),
-        ("teacher", "teacher.demo@schoolcommand.local", "Class Teacher", None, "demo-teacher-001"),
-        ("subject", "subject.demo@schoolcommand.local", "Subject Teacher", None, "demo-teacher-002"),
-        ("parent", "parent.demo@schoolcommand.local", "Parent", "demo-student-0001", None),
-        ("technical", "technical.demo@schoolcommand.local", "Technical Team", None, "demo-staff-001"),
-    ]
-    existing_user_ids = {
+    existing_demo_user_ids = {
         row["user_id"]
         for row in db.execute(
             "SELECT user_id FROM demo_users WHERE is_demo=1"
@@ -502,20 +558,18 @@ def _provision_demo_users(
     if (
         configured_password is None
         and os.environ.get("SCHOOL_COMMAND_ENV", "development").lower() == "production"
-        and any(f"demo-user-{spec[0]}" not in existing_user_ids for spec in user_specs)
+        and any(
+            f"demo-user-{spec[0]}" not in existing_demo_user_ids
+            for spec in DEMO_USER_SPECS
+        )
     ):
         raise ValueError(
             "Set SCHOOL_COMMAND_DEMO_PASSWORD or "
             "SCHOOL_COMMAND_DEMO_PASSWORD_FILE before first production setup."
         )
-    for user_id, email, role, student_id, employee_id in user_specs:
+    for user_id, email, role, student_id, employee_id in DEMO_USER_SPECS:
         stable_user_id = f"demo-user-{user_id}"
-        if stable_user_id in existing_user_ids:
-            db.execute(
-                "UPDATE demo_users SET role=?,student_id=?,employee_id=? WHERE user_id=?",
-                (role, student_id, employee_id, stable_user_id),
-            )
-        else:
+        if stable_user_id not in existing_demo_user_ids:
             if configured_password is None:
                 password = secrets.token_urlsafe(15)
             else:
@@ -528,12 +582,16 @@ def _provision_demo_users(
                 (stable_user_id, email, role, salt, password_hash, iterations,
                  student_id, employee_id),
             )
-            credential_output.append({"role": role, "email": email, "password": password})
-        if role == "Parent" and student_id:
-            db.execute(
-                "INSERT OR IGNORE INTO parent_children (user_id,student_id,is_demo) VALUES (?,?,1)",
-                (stable_user_id, student_id),
+            existing_demo_user_ids.add(stable_user_id)
+            credential_output.append(
+                {"role": role, "email": email, "password": password}
             )
+            if role == "Parent" and student_id:
+                db.execute(
+                    "INSERT OR IGNORE INTO parent_children "
+                    "(user_id,student_id,is_demo) VALUES (?,?,1)",
+                    (stable_user_id, student_id),
+                )
     users = db.execute(
         "SELECT user_id FROM demo_users WHERE is_demo=1 ORDER BY user_id"
     ).fetchall()
@@ -579,10 +637,7 @@ def grade_for_marks(marks: int, maximum: int) -> str:
 
 def seed_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[str, str]]:
     """Seed once when no demo records exist; return any newly generated logins."""
-    _backup_before_schema_upgrade(db)
-    db.executescript(SCHEMA)
-    _ensure_access_schema(db)
-    db.commit()
+    migrate_database(db)
     credential_output: list[dict[str, str]] = []
     if any(
         db.execute(f"SELECT COUNT(*) FROM {table} WHERE is_demo = 1").fetchone()[0]
@@ -891,7 +946,23 @@ def reset_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[s
     except Exception:
         db.rollback()
         raise
-    return seed_demo(db, today)
+    credentials = seed_demo(db, today)
+    db.executemany(
+        "UPDATE demo_users SET role=?,student_id=?,employee_id=? "
+        "WHERE user_id=? AND is_demo=1",
+        [
+            (role, student_id, employee_id, f"demo-user-{user_id}")
+            for user_id, _, role, student_id, employee_id in DEMO_USER_SPECS
+        ],
+    )
+    parent_user_id, parent_student_id = "demo-user-parent", "demo-student-0001"
+    db.execute(
+        "INSERT OR IGNORE INTO parent_children (user_id,student_id,is_demo) "
+        "VALUES (?,?,1)",
+        (parent_user_id, parent_student_id),
+    )
+    db.commit()
+    return credentials
 
 
 if __name__ == "__main__":

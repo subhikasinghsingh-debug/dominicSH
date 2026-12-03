@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app
-from demo_data import connect, reset_demo, seed_demo
+from demo_data import connect, migrate_database, reset_demo, seed_demo
 from app import (
     backup_files,
     ensure_database,
@@ -68,6 +68,119 @@ class DemoDataTests(unittest.TestCase):
                 "SELECT SUM(amount) FROM fee_payments WHERE is_demo=1"
             ).fetchone()[0],
         )
+
+    def test_startup_preserves_existing_account_details_and_sessions(self):
+        user_id = "demo-user-director"
+        self.db.execute(
+            "UPDATE demo_users SET role=?,student_id=?,employee_id=?,"
+            "password_salt=?,password_hash=?,password_iterations=? WHERE user_id=?",
+            (
+                "Registrar",
+                "demo-student-0001",
+                "demo-staff-001",
+                "retained-salt",
+                "retained-hash",
+                12345,
+                user_id,
+            ),
+        )
+        self.db.execute(
+            "UPDATE demo_users SET student_id='demo-student-0002' "
+            "WHERE user_id='demo-user-parent'"
+        )
+        self.db.execute(
+            "DELETE FROM parent_children WHERE user_id='demo-user-parent'"
+        )
+        self.db.execute(
+            "INSERT INTO app_sessions VALUES (?,?,?,?)",
+            ("retained-session", user_id, "retained-csrf", "2099-01-01T00:00:00+00:00"),
+        )
+        self.db.commit()
+
+        ensure_database(self.database)
+
+        account = self.db.execute(
+            "SELECT role,student_id,employee_id,password_salt,password_hash,"
+            "password_iterations FROM demo_users WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+        self.assertEqual(
+            tuple(account),
+            (
+                "Registrar",
+                "demo-student-0001",
+                "demo-staff-001",
+                "retained-salt",
+                "retained-hash",
+                12345,
+            ),
+        )
+        session = self.db.execute(
+            "SELECT user_id,csrf_token,expires_at FROM app_sessions "
+            "WHERE session_hash='retained-session'"
+        ).fetchone()
+        self.assertEqual(
+            tuple(session),
+            (user_id, "retained-csrf", "2099-01-01T00:00:00+00:00"),
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT student_id FROM demo_users WHERE user_id='demo-user-parent'"
+            ).fetchone()[0],
+            "demo-student-0002",
+        )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT COUNT(*) FROM parent_children "
+                "WHERE user_id='demo-user-parent'"
+            ).fetchone()[0],
+            0,
+        )
+
+    def test_startup_rejects_demo_employee_id_collision_without_mutating_real_record(self):
+        collision_database = Path(self.temp_dir.name) / "collision.sqlite3"
+        collision_db = connect(collision_database)
+        try:
+            migrate_database(collision_db)
+            real_employee = (
+                "demo-teacher-001", "teacher", "Real Teacher", "Teacher", "Science",
+                "teacher@real.example", "+91-99999-00001", "2020-06-01", "Active",
+                "Science", "", 0,
+            )
+            collision_db.execute(
+                "INSERT INTO employees "
+                "(employee_id,category,name,designation,department,email,phone,"
+                "joining_date,status,subjects,assigned_classes,is_demo) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                real_employee,
+            )
+            collision_db.commit()
+
+            with self.assertRaisesRegex(
+                sqlite3.IntegrityError, "UNIQUE constraint failed: employees.employee_id"
+            ):
+                ensure_database(collision_database)
+
+            self.assertEqual(
+                tuple(collision_db.execute(
+                    "SELECT * FROM employees WHERE employee_id='demo-teacher-001'"
+                ).fetchone()),
+                real_employee,
+            )
+            self.assertEqual(
+                collision_db.execute(
+                    "SELECT COUNT(*) FROM employees WHERE is_demo=1"
+                ).fetchone()[0],
+                0,
+            )
+            self.assertEqual(
+                collision_db.execute(
+                    "SELECT COUNT(*) FROM demo_users"
+                ).fetchone()[0],
+                0,
+            )
+        finally:
+            collision_db.close()
 
     def test_existing_database_records_survive_startup(self):
         student_id = "demo-student-0001"
@@ -276,6 +389,13 @@ class DemoDataTests(unittest.TestCase):
             "demo-student-0001",
         )
         self.assertEqual(
+            tuple(self.db.execute(
+                "SELECT student_id,is_demo FROM parent_children "
+                "WHERE user_id='demo-user-parent'"
+            ).fetchone()),
+            ("demo-student-0001", 1),
+        )
+        self.assertEqual(
             self.db.execute(
                 "SELECT employee_id FROM demo_users WHERE user_id='demo-user-teacher'"
             ).fetchone()[0],
@@ -322,7 +442,7 @@ class DemoDataTests(unittest.TestCase):
         finally:
             backup.close()
         self.assertEqual(
-            self.db.execute("PRAGMA user_version").fetchone()[0], 1,
+            self.db.execute("PRAGMA user_version").fetchone()[0], 2,
         )
 
     def test_direct_seed_backs_up_before_schema_upgrade(self):
@@ -352,7 +472,7 @@ class DemoDataTests(unittest.TestCase):
         finally:
             backup.close()
         self.assertEqual(
-            self.db.execute("PRAGMA user_version").fetchone()[0], 1,
+            self.db.execute("PRAGMA user_version").fetchone()[0], 2,
         )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import getpass
 from io import StringIO
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -37,6 +38,11 @@ from demo_data import (
     school_days,
     set_demo_password,
     seed_demo,
+)
+from email_enrollment import (
+    EnrollmentError,
+    request_director_email_enrollment,
+    verify_director_email_enrollment,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -4748,6 +4754,16 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
                         error = "Each account must have a different username."
                         break
                     seen_usernames.add(username.casefold())
+                    registered_email_owner = db.execute(
+                        "SELECT 1 FROM demo_users WHERE user_id<>? "
+                        "AND lower(registered_email)=lower(?) LIMIT 1",
+                        (user_id, username),
+                    ).fetchone()
+                    if registered_email_owner:
+                        error = (
+                            "A username cannot use another account's registered email."
+                        )
+                        break
                     if password and not 12 <= len(password) <= 128:
                         error = "New passwords must be between 12 and 128 characters."
                         break
@@ -6345,9 +6361,14 @@ def main() -> int:
         "command", nargs="?",
         choices=(
             "serve", "setup", "verify", "backup", "validate-backup",
-            "set-demo-password",
+            "set-demo-password", "enroll-director-email",
+            "verify-director-email",
         ),
         default="serve",
+    )
+    parser.add_argument(
+        "--email",
+        help="Registered email address to enroll for the existing Director account.",
     )
     parser.add_argument(
         "--database",
@@ -6367,6 +6388,27 @@ def main() -> int:
         return 2
     parser.add_argument("--port", type=int, default=default_port)
     args = parser.parse_args()
+
+    if args.command in ("enroll-director-email", "verify-director-email"):
+        if not args.database.is_file():
+            print("The active database does not exist.", file=sys.stderr)
+            return 1
+        try:
+            if args.command == "enroll-director-email":
+                if not args.email:
+                    raise EnrollmentError(
+                        "Provide --email with the registered address to enroll."
+                    )
+                request_director_email_enrollment(args.database, args.email)
+                print("Verification code sent to the pending Director email address.")
+            else:
+                otp = getpass.getpass("Director email verification code: ")
+                verify_director_email_enrollment(args.database, otp)
+                print("Director registered email ownership verified.")
+        except (EnrollmentError, OSError, sqlite3.Error) as error:
+            print(f"Director email enrollment failed: {error}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.command == "set-demo-password":
         try:
