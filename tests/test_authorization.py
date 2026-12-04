@@ -4,6 +4,7 @@ import json
 import os
 import re
 import secrets
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -20,6 +21,11 @@ from urllib.request import (
 import app
 from app import NAV_ITEMS, SchoolHandler
 from demo_data import connect, seed_demo
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, file, code, message, headers, new_url):
+        return None
 
 
 class AuthorizationTests(unittest.TestCase):
@@ -108,6 +114,33 @@ class AuthorizationTests(unittest.TestCase):
             return response.status, response.read().decode()
         except HTTPError as error:
             return error.code, error.read().decode()
+
+    def begin_google_oauth(self):
+        opener = build_opener(
+            ProxyHandler({}), HTTPCookieProcessor(CookieJar()), NoRedirect()
+        )
+        with patch(
+            "app.google_authorization_url",
+            return_value="https://accounts.google.test/",
+        ):
+            with self.assertRaises(HTTPError) as start:
+                opener.open(self.base_url + "/auth/google", timeout=10)
+        self.assertEqual(start.exception.code, 303)
+        callback_state = re.search(
+            r"school_google_state=([^;]+)",
+            "\n".join(start.exception.headers.get_all("Set-Cookie", [])),
+        ).group(1)
+        return opener, callback_state
+
+    def google_callback(self, opener, state, values):
+        callback_url = (
+            self.base_url + "/auth/google/callback?" +
+            urlencode({"state": state, **values})
+        )
+        with self.assertRaises(HTTPError) as callback:
+            opener.open(callback_url, timeout=10)
+        self.assertEqual(callback.exception.code, 303)
+        return callback.exception
 
     def test_health_endpoint_reports_database_connection_without_login(self):
         response = build_opener(ProxyHandler({})).open(
@@ -261,15 +294,8 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual(send_email.call_count, 1)
 
     def test_google_callback_creates_session_for_matching_existing_account(self):
-        class NoRedirect(HTTPRedirectHandler):
-            def redirect_request(self, request, file, code, message, headers, new_url):
-                return None
-
-        opener = build_opener(
-            ProxyHandler({}), HTTPCookieProcessor(CookieJar()), NoRedirect()
-        )
+        opener, callback_state = self.begin_google_oauth()
         with (
-            patch("app.google_authorization_url", return_value="https://accounts.google.test/"),
             patch("app.exchange_authorization_code", return_value="verified-id-token"),
             patch(
                 "app.verify_google_id_token",
@@ -280,26 +306,192 @@ class AuthorizationTests(unittest.TestCase):
                 },
             ),
         ):
-            with self.assertRaises(HTTPError) as start:
-                opener.open(self.base_url + "/auth/google", timeout=10)
-            self.assertEqual(start.exception.code, 303)
-            callback_state = re.search(
-                r"school_google_state=([^;]+)",
-                "\n".join(start.exception.headers.get_all("Set-Cookie", [])),
-            ).group(1)
-            callback_url = (
-                self.base_url + "/auth/google/callback?" +
-                urlencode({"state": callback_state, "code": "authorization-code"})
+            callback = self.google_callback(
+                opener, callback_state, {"code": "authorization-code"}
             )
-            with self.assertRaises(HTTPError) as callback:
-                opener.open(callback_url, timeout=10)
-            self.assertEqual(callback.exception.code, 303)
             self.assertIn("HttpOnly", "\n".join(
-                callback.exception.headers.get_all("Set-Cookie", [])
+                callback.headers.get_all("Set-Cookie", [])
             ))
             dashboard = opener.open(self.base_url + "/", timeout=10).read().decode()
             self.assertIn("<h1>School overview</h1>", dashboard)
             self.assertIn("Director", dashboard)
+
+    def test_google_callback_handles_unexpected_oauth_setup_failure_safely(self):
+        opener, callback_state = self.begin_google_oauth()
+        raw_error = (
+            "OAuth setup failed CLIENT_SECRET ACCESS_TOKEN_SECRET "
+            "ID_TOKEN_SECRET AUTH_CODE_SECRET STATE_SECRET"
+        )
+        with (
+            patch("google_signin._flow", side_effect=RuntimeError(raw_error)),
+            patch.object(SchoolHandler, "log_error", autospec=True) as diagnostic,
+            patch.object(SchoolHandler, "log_message", autospec=True) as access_log,
+            self.assertLogs("google_signin", level="ERROR") as oauth_diagnostic,
+        ):
+            callback = self.google_callback(
+                opener,
+                callback_state,
+                {"code": "AUTH_CODE_SECRET"},
+            )
+
+        self.assertEqual(callback.headers["Location"], "/login?google_error=1")
+        login_page = opener.open(
+            self.base_url + "/login?google_error=1", timeout=10,
+        ).read().decode()
+        self.assertIn(
+            "Google sign-in could not be completed. Try again or use your password.",
+            login_page,
+        )
+        logged = (
+            repr(diagnostic.call_args_list)
+            + repr(access_log.call_args_list)
+            + "\n".join(oauth_diagnostic.output)
+        )
+        self.assertIn("token_exchange_setup", logged)
+        self.assertIn("exception_type=RuntimeError", logged)
+        for secret in (
+            "CLIENT_SECRET",
+            "ACCESS_TOKEN_SECRET",
+            "ID_TOKEN_SECRET",
+            "AUTH_CODE_SECRET",
+            "STATE_SECRET",
+            "OAuth setup failed",
+            callback_state,
+        ):
+            self.assertNotIn(secret, logged)
+
+    def test_google_callback_logs_safe_state_and_provider_failure_reasons(self):
+        opener, callback_state = self.begin_google_oauth()
+        cookie_less_client = build_opener(ProxyHandler({}), NoRedirect())
+        with (
+            patch.object(SchoolHandler, "log_error", autospec=True) as diagnostic,
+            patch.object(SchoolHandler, "log_message", autospec=True) as access_log,
+        ):
+            self.google_callback(
+                cookie_less_client,
+                callback_state,
+                {"code": "AUTH_CODE_SECRET"},
+            )
+            diagnostic_calls = [
+                (call.args[1], call.args[2:])
+                for call in diagnostic.call_args_list
+            ]
+            self.assertIn(
+                (
+                    "Google OAuth callback rejected "
+                    "(stage=state_validation, reason=%s)",
+                    ("missing_state_cookie",),
+                ),
+                diagnostic_calls,
+            )
+            logged = repr(diagnostic.call_args_list) + repr(access_log.call_args_list)
+            self.assertNotIn("AUTH_CODE_SECRET", logged)
+            self.assertNotIn(callback_state, logged)
+
+            self.google_callback(
+                opener,
+                callback_state,
+                {
+                    "error": "access_denied",
+                    "error_description": "PROVIDER_DETAILS_SECRET",
+                },
+            )
+            self.assertIn(
+                (
+                    "Google OAuth callback rejected "
+                    "(stage=provider_response, reason=%s)",
+                    ("access_denied",),
+                ),
+                [
+                    (call.args[1], call.args[2:])
+                    for call in diagnostic.call_args_list
+                ],
+            )
+            logged = repr(diagnostic.call_args_list) + repr(access_log.call_args_list)
+            self.assertNotIn("PROVIDER_DETAILS_SECRET", logged)
+            self.assertNotIn(callback_state, logged)
+
+    def test_google_callback_logs_safe_account_match_failure(self):
+        opener, callback_state = self.begin_google_oauth()
+        with (
+            patch("app.exchange_authorization_code", return_value="ID_TOKEN_SECRET"),
+            patch(
+                "app.verify_google_id_token",
+                return_value={
+                    "email": "EMAIL_SECRET@example.test",
+                    "email_verified": True,
+                    "sub": "google-user-unknown",
+                },
+            ),
+            patch(
+                "app.existing_account_for_identity",
+                side_effect=app.GoogleSignInError(
+                    "This verified Google email is not linked to an existing "
+                    "SCHOOL COMMAND account."
+                ),
+            ),
+            patch.object(SchoolHandler, "log_error", autospec=True) as diagnostic,
+        ):
+            self.google_callback(
+                opener,
+                callback_state,
+                {"code": "AUTH_CODE_SECRET"},
+            )
+
+        diagnostic_calls = [
+            (call.args[1], call.args[2:])
+            for call in diagnostic.call_args_list
+        ]
+        logged = repr(diagnostic.call_args_list)
+        self.assertIn(
+            (
+                "Google OAuth callback rejected "
+                "(stage=account_match, reason=%s)",
+                ("no_matching_existing_account",),
+            ),
+            diagnostic_calls,
+        )
+        for secret in (
+            "ID_TOKEN_SECRET",
+            "EMAIL_SECRET",
+            "AUTH_CODE_SECRET",
+            callback_state,
+        ):
+            self.assertNotIn(secret, logged)
+
+    def test_google_callback_logs_database_error_type_without_message(self):
+        callback_client, callback_state = self.begin_google_oauth()
+        with (
+            patch(
+                "app.consume_oauth_state",
+                side_effect=sqlite3.OperationalError("DATABASE_PATH_SECRET"),
+            ),
+            patch.object(SchoolHandler, "log_error", autospec=True) as diagnostic,
+        ):
+            self.google_callback(
+                callback_client,
+                callback_state,
+                {"code": "AUTH_CODE_SECRET"},
+            )
+
+        database_failure = next(
+            call.args
+            for call in diagnostic.call_args_list
+            if call.args[1].startswith(
+                "Google OAuth callback database failure"
+            )
+        )
+        logged = repr(diagnostic.call_args_list)
+        self.assertEqual(
+            database_failure[1],
+            "Google OAuth callback database failure "
+            "(stage=state_validation, exception_type=%s, "
+            "sqlite_errorcode=%s, sqlite_errorname=%s)",
+        )
+        self.assertEqual(database_failure[2], "OperationalError")
+        self.assertNotIn("DATABASE_PATH_SECRET", logged)
+        self.assertNotIn("AUTH_CODE_SECRET", logged)
+        self.assertNotIn(callback_state, logged)
 
     def test_login_requires_csrf_token_and_throttles_repeated_failures(self):
         anonymous = build_opener(

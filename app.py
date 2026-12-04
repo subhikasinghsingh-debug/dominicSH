@@ -114,6 +114,20 @@ ROLE_MODULES = {
     "Parent": {"dashboard", "students", "classes", "attendance", "attendance_reports", "fees", "payments", "academics", "announcements", "buses"},
     "Technical Team": {"dashboard", "boards", "issues"},
 }
+GOOGLE_OAUTH_PROVIDER_ERRORS = {
+    "access_denied",
+    "account_selection_required",
+    "interaction_required",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "login_required",
+    "server_error",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_response_type",
+}
 PAGE_ALIASES = {"examinations": "academics"}
 LOGIN_ATTEMPT_WINDOW_SECONDS = 300
 LOGIN_ATTEMPT_LIMIT = 5
@@ -134,6 +148,17 @@ def secure_cookie_suffix(connection: object) -> str:
     tls_connection = isinstance(connection, ssl.SSLSocket)
     secure_environment = os.environ.get("COOKIE_SECURE", "").lower() in {"1", "true", "yes"}
     return "; Secure" if tls_connection or secure_environment else ""
+
+
+def google_account_match_failure_reason(error: GoogleSignInError) -> str:
+    if str(error) == "The Google account must have a verified email.":
+        return "email_unverified_or_invalid"
+    if str(error) == (
+        "This verified Google email is not linked to an existing "
+        "SCHOOL COMMAND account."
+    ):
+        return "no_matching_existing_account"
+    return "account_match_rejected"
 
 
 def student_scope(
@@ -4191,6 +4216,17 @@ class SchoolHandler(BaseHTTPRequestHandler):
     database: Path
     server_version = "SchoolCommandDemo/1.0"
 
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        if urlparse(self.path).path == "/auth/google/callback":
+            self.log_message(
+                '"%s /auth/google/callback" %s %s',
+                self.command,
+                code,
+                size,
+            )
+            return
+        super().log_request(code, size)
+
     def log_message(self, fmt: str, *args: object) -> None:
         sys.stderr.write(f"[school-command] {self.address_string()} {fmt % args}\n")
 
@@ -4383,21 +4419,72 @@ class SchoolHandler(BaseHTTPRequestHandler):
                             db, state_cookie.value, returned_state
                         )
                     )
-            except sqlite3.Error:
-                self.log_error("Database error validating Google OAuth state")
+            except sqlite3.Error as error:
+                self.log_error(
+                    "Google OAuth callback database failure "
+                    "(stage=state_validation, exception_type=%s, "
+                    "sqlite_errorcode=%s, sqlite_errorname=%s)",
+                    type(error).__name__,
+                    getattr(error, "sqlite_errorcode", None),
+                    getattr(error, "sqlite_errorname", None),
+                )
                 self.redirect("/login?google_error=1", [clear_state_cookie])
                 return
             if not state_valid:
+                if not state_cookie:
+                    state_reason = "missing_state_cookie"
+                elif not returned_state:
+                    state_reason = "missing_returned_state"
+                else:
+                    state_reason = "mismatch_expired_or_replayed_state"
+                self.log_error(
+                    "Google OAuth callback rejected "
+                    "(stage=state_validation, reason=%s)",
+                    state_reason,
+                )
                 self.redirect("/login?google_error=1", [clear_state_cookie])
                 return
             if query.get("error") or not code:
+                provider_error = query.get("error", [""])[0]
+                if provider_error:
+                    reason = (
+                        provider_error
+                        if provider_error in GOOGLE_OAUTH_PROVIDER_ERRORS
+                        else "unrecognized_provider_error"
+                    )
+                else:
+                    reason = "missing_authorization_code"
+                self.log_error(
+                    "Google OAuth callback rejected "
+                    "(stage=provider_response, reason=%s)",
+                    reason,
+                )
                 self.redirect("/login?google_error=1", [clear_state_cookie])
                 return
             try:
                 id_token = exchange_authorization_code(code, returned_state)
                 claims = verify_google_id_token(id_token)
+            except GoogleSignInError as error:
+                self.log_error(
+                    "Google OAuth callback rejected "
+                    "(stage=identity_verification, reason=identity_rejected, "
+                    "exception_type=%s)",
+                    type(error).__name__,
+                )
+                self.redirect("/login?google_error=1", [clear_state_cookie])
+                return
+            try:
                 with database_connection(self.database) as db:
-                    account = existing_account_for_identity(db, claims)
+                    try:
+                        account = existing_account_for_identity(db, claims)
+                    except GoogleSignInError as error:
+                        self.log_error(
+                            "Google OAuth callback rejected "
+                            "(stage=account_match, reason=%s)",
+                            google_account_match_failure_reason(error),
+                        )
+                        self.redirect("/login?google_error=1", [clear_state_cookie])
+                        return
                     token = secrets.token_urlsafe(32)
                     csrf = secrets.token_urlsafe(24)
                     db.execute(
@@ -4422,10 +4509,15 @@ class SchoolHandler(BaseHTTPRequestHandler):
                         clear_state_cookie,
                     ],
                 )
-            except GoogleSignInError:
-                self.redirect("/login?google_error=1", [clear_state_cookie])
-            except sqlite3.Error:
-                self.log_error("Database error during Google sign-in")
+            except sqlite3.Error as error:
+                self.log_error(
+                    "Google OAuth callback database failure "
+                    "(stage=account_or_session, exception_type=%s, "
+                    "sqlite_errorcode=%s, sqlite_errorname=%s)",
+                    type(error).__name__,
+                    getattr(error, "sqlite_errorcode", None),
+                    getattr(error, "sqlite_errorname", None),
+                )
                 self.redirect("/login?google_error=1", [clear_state_cookie])
             return
         if path.path == "/forgot-password":

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import sqlite3
@@ -12,6 +13,18 @@ from urllib.parse import urlparse
 
 OAUTH_STATE_LIFETIME = timedelta(minutes=10)
 GOOGLE_SCOPES = ("openid", "email")
+_LOGGER = logging.getLogger(__name__)
+_SAFE_OAUTH_ERROR_CODES = {
+    "access_denied",
+    "invalid_client",
+    "invalid_grant",
+    "invalid_request",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "unauthorized_client",
+    "unsupported_grant_type",
+}
 EMAIL_PATTERN = re.compile(
     r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
@@ -21,6 +34,18 @@ EMAIL_PATTERN = re.compile(
 
 class GoogleSignInError(Exception):
     """A safe, user-presentable Google sign-in error."""
+
+
+def _log_oauth_exception(stage: str, error: Exception) -> None:
+    details = [f"exception_type={type(error).__name__}"]
+    response = getattr(error, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if type(status_code) is int and 100 <= status_code <= 599:
+        details.append(f"http_status={status_code}")
+    error_code = getattr(error, "error", None)
+    if isinstance(error_code, str) and error_code in _SAFE_OAUTH_ERROR_CODES:
+        details.append(f"oauth_error={error_code}")
+    _LOGGER.error("Google OAuth %s failed (%s)", stage, ", ".join(details))
 
 
 def _configuration() -> tuple[str, str, str]:
@@ -95,16 +120,31 @@ def authorization_url(state: str) -> str:
 
 def exchange_authorization_code(code: str, state: str) -> str:
     if not code or len(code) > 4096:
+        _LOGGER.warning(
+            "Google OAuth token exchange rejected (reason=invalid_authorization_code)"
+        )
         raise GoogleSignInError("The Google authorization response was invalid.")
-    flow = _flow(state)
+    try:
+        flow = _flow(state)
+    except Exception as error:
+        _log_oauth_exception("token_exchange_setup", error)
+        if isinstance(error, GoogleSignInError):
+            raise
+        raise GoogleSignInError(
+            "Google sign-in could not be completed. Please try again."
+        ) from error
     try:
         flow.fetch_token(code=code)
     except Exception as error:
+        _log_oauth_exception("token_exchange", error)
         raise GoogleSignInError(
             "Google sign-in could not be completed. Please try again."
         ) from error
     id_token = flow.credentials.id_token
     if not isinstance(id_token, str) or not id_token:
+        _LOGGER.warning(
+            "Google OAuth token exchange rejected (reason=missing_identity_token)"
+        )
         raise GoogleSignInError("Google did not return a valid identity token.")
     return id_token
 
@@ -115,6 +155,7 @@ def verify_google_id_token(id_token: str) -> dict[str, object]:
         from google.auth.transport.requests import Request
         from google.oauth2 import id_token as google_id_token
     except ImportError as error:
+        _log_oauth_exception("id_token_verification_dependencies", error)
         raise GoogleSignInError(
             "Google sign-in dependencies are unavailable; install requirements.txt."
         ) from error
@@ -124,6 +165,7 @@ def verify_google_id_token(id_token: str) -> dict[str, object]:
             id_token, Request(), audience=client_id
         )
     except Exception as error:
+        _log_oauth_exception("id_token_verification", error)
         raise GoogleSignInError("The Google identity token was not accepted.") from error
 
     issuer = claims.get("iss")
@@ -131,16 +173,33 @@ def verify_google_id_token(id_token: str) -> dict[str, object]:
     email_verified = claims.get("email_verified")
     email = claims.get("email")
     subject = claims.get("sub")
-    if (
-        not isinstance(issuer, str)
-        or issuer not in {"accounts.google.com", "https://accounts.google.com"}
-        or audience != client_id
-        or not (email_verified is True or email_verified == "true")
-        or not isinstance(email, str)
-        or not EMAIL_PATTERN.fullmatch(email)
-        or not isinstance(subject, str)
-        or not subject
-    ):
+    if not isinstance(issuer, str) or issuer not in {
+        "accounts.google.com",
+        "https://accounts.google.com",
+    }:
+        _LOGGER.warning(
+            "Google OAuth ID-token verification rejected (reason=invalid_issuer)"
+        )
+        raise GoogleSignInError("The Google identity token was not accepted.")
+    if audience != client_id:
+        _LOGGER.warning(
+            "Google OAuth ID-token verification rejected (reason=audience_mismatch)"
+        )
+        raise GoogleSignInError("The Google identity token was not accepted.")
+    if not (email_verified is True or email_verified == "true"):
+        _LOGGER.warning(
+            "Google OAuth ID-token verification rejected (reason=email_not_verified)"
+        )
+        raise GoogleSignInError("The Google identity token was not accepted.")
+    if not isinstance(email, str) or not EMAIL_PATTERN.fullmatch(email):
+        _LOGGER.warning(
+            "Google OAuth ID-token verification rejected (reason=invalid_email_claim)"
+        )
+        raise GoogleSignInError("The Google identity token was not accepted.")
+    if not isinstance(subject, str) or not subject:
+        _LOGGER.warning(
+            "Google OAuth ID-token verification rejected (reason=missing_subject)"
+        )
         raise GoogleSignInError("The Google identity token was not accepted.")
     return claims
 

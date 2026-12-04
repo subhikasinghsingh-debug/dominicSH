@@ -11,6 +11,7 @@ from demo_data import connect, seed_demo
 from google_signin import (
     GoogleSignInError,
     consume_oauth_state,
+    exchange_authorization_code,
     existing_account_for_identity,
     store_oauth_state,
     verify_google_id_token,
@@ -52,6 +53,18 @@ def fake_google_auth_modules(verifier):
     }
 
 
+def fake_google_oauthlib_modules(flow_class):
+    oauthlib = types.ModuleType("google_auth_oauthlib")
+    oauthlib.__path__ = []
+    flow_module = types.ModuleType("google_auth_oauthlib.flow")
+    flow_module.Flow = flow_class
+    oauthlib.flow = flow_module
+    return {
+        "google_auth_oauthlib": oauthlib,
+        "google_auth_oauthlib.flow": flow_module,
+    }
+
+
 class GoogleSignInTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -82,12 +95,58 @@ class GoogleSignInTests(unittest.TestCase):
         self.assertFalse(consume_oauth_state(self.db, expired, expired, now))
 
     def test_invalid_google_signature_or_token_is_rejected(self):
-        verifier = Mock(side_effect=ValueError("invalid signature"))
-        with patch.dict(sys.modules, fake_google_auth_modules(verifier)):
-            with self.assertRaises(GoogleSignInError):
-                verify_google_id_token("invalid-token")
+        verifier = Mock(side_effect=ValueError(
+            "ID_TOKEN_SECRET ACCESS_TOKEN_SECRET CLIENT_SECRET AUTH_CODE_SECRET"
+        ))
+        with (
+            patch.dict(sys.modules, fake_google_auth_modules(verifier)),
+            self.assertLogs("google_signin", level="ERROR") as diagnostic,
+            self.assertRaises(GoogleSignInError),
+        ):
+            verify_google_id_token("ID_TOKEN_SECRET")
         verifier.assert_called_once()
         self.assertEqual(verifier.call_args.kwargs["audience"], "test-client-id")
+        logged = "\n".join(diagnostic.output)
+        self.assertIn("id_token_verification", logged)
+        self.assertIn("exception_type=ValueError", logged)
+        for secret in (
+            "ID_TOKEN_SECRET",
+            "ACCESS_TOKEN_SECRET",
+            "CLIENT_SECRET",
+            "AUTH_CODE_SECRET",
+        ):
+            self.assertNotIn(secret, logged)
+
+    def test_token_exchange_diagnostic_omits_oauth_secrets_and_raw_error(self):
+        flow = Mock()
+        token_error = ValueError(
+            "ID_TOKEN_SECRET ACCESS_TOKEN_SECRET CLIENT_SECRET AUTH_CODE_SECRET"
+        )
+        token_error.response = types.SimpleNamespace(status_code=400)
+        token_error.error = "invalid_grant"
+        flow.fetch_token.side_effect = token_error
+        flow_class = Mock()
+        flow_class.from_client_config.return_value = flow
+
+        with (
+            patch.dict(sys.modules, fake_google_oauthlib_modules(flow_class)),
+            self.assertLogs("google_signin", level="ERROR") as diagnostic,
+            self.assertRaises(GoogleSignInError),
+        ):
+            exchange_authorization_code("AUTH_CODE_SECRET", "state")
+
+        logged = "\n".join(diagnostic.output)
+        self.assertIn("token_exchange", logged)
+        self.assertIn("exception_type=ValueError", logged)
+        self.assertIn("http_status=400", logged)
+        self.assertIn("oauth_error=invalid_grant", logged)
+        for secret in (
+            "ID_TOKEN_SECRET",
+            "ACCESS_TOKEN_SECRET",
+            "CLIENT_SECRET",
+            "AUTH_CODE_SECRET",
+        ):
+            self.assertNotIn(secret, logged)
 
     def test_unverified_google_email_is_rejected(self):
         verifier = Mock(return_value={
