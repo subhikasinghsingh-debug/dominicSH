@@ -1,4 +1,4 @@
-"""Local SCHOOL COMMAND demo application. Uses only Python's standard library."""
+"""Local SCHOOL COMMAND demo using the standard library and Google auth packages."""
 
 from __future__ import annotations
 
@@ -43,6 +43,23 @@ from email_enrollment import (
     EnrollmentError,
     request_director_email_enrollment,
     verify_director_email_enrollment,
+)
+from google_signin import (
+    GoogleSignInError,
+    authorization_url as google_authorization_url,
+    consume_oauth_state,
+    exchange_authorization_code,
+    existing_account_for_identity,
+    store_oauth_state,
+    verify_google_id_token,
+)
+from password_reset import (
+    PasswordResetError,
+    complete_password_reset,
+    password_strength_error,
+    request_password_reset,
+    reset_token_is_valid,
+    verify_password_reset_otp,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -552,11 +569,17 @@ def verify_database(database: Path) -> list[str]:
     return errors
 
 
-def _login_content(show_error: bool = False, csrf_token: str = "") -> str:
+def _login_content(
+    show_error: bool = False, csrf_token: str = "", notice: str = "",
+) -> str:
     error = (
         '<p class="login-error" role="alert" aria-live="assertive">'
         "The email address or password was not accepted. Please try again.</p>"
         if show_error else ""
+    )
+    notice_html = (
+        f'<p class="login-notice" role="status">{html.escape(notice)}</p>'
+        if notice else ""
     )
     return f"""<main class="login-page" aria-labelledby="login-school-name">
 <header class="login-brand">
@@ -568,6 +591,7 @@ def _login_content(show_error: bool = False, csrf_token: str = "") -> str:
 <h2 id="login-heading">Welcome Back</h2>
 <p class="sub">Sign in to access your dashboard</p>
 {error}
+{notice_html}
 <form method="post" action="/login" id="login-form">
 <input type="hidden" name="login_csrf" value="{html.escape(csrf_token, quote=True)}">
 <div class="login-field">
@@ -589,11 +613,17 @@ def _login_content(show_error: bool = False, csrf_token: str = "") -> str:
 </button>
 </div>
 </div>
+<p class="forgot-password"><a href="/forgot-password">Forgot Password?</a></p>
 <button class="login-submit" id="login-submit" type="submit">
 <span class="login-spinner" id="login-spinner" aria-hidden="true" hidden></span>
 <span id="login-submit-label">Sign In</span>
 </button>
 </form>
+<div class="login-divider"><span>or</span></div>
+<a class="login-google" href="/auth/google" aria-label="Continue with Google">
+<svg aria-hidden="true" viewBox="0 0 48 48"><path fill="#4285F4" d="M43.6 24.5c0-1.4-.1-2.8-.4-4.1H24v7.8h11a9.4 9.4 0 0 1-4.1 6.2v5.1h6.6c3.9-3.6 6.1-8.8 6.1-15Z"/><path fill="#34A853" d="M24 44c5.5 0 10.1-1.8 13.5-4.8l-6.6-5.1c-1.8 1.2-4.1 1.9-6.9 1.9-5.3 0-9.8-3.6-11.4-8.5H5.8v5.3A20 20 0 0 0 24 44Z"/><path fill="#FBBC05" d="M12.6 27.5a12 12 0 0 1 0-7.1v-5.3H5.8a20 20 0 0 0 0 17.7l6.8-5.3Z"/><path fill="#EA4335" d="M24 12c3 0 5.7 1 7.8 3.1l5.8-5.8C34.1 6.1 29.5 4 24 4A20 20 0 0 0 5.8 15.1l6.8 5.3C14.2 15.6 18.7 12 24 12Z"/></svg>
+<span>Continue with Google</span>
+</a>
 <p class="login-secure">
 <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"></path><path d="m9 12 2 2 4-4"></path></svg>
 <span>Secure School Access</span>
@@ -652,6 +682,83 @@ def _login_content(show_error: bool = False, csrf_token: str = "") -> str:
     }});
 }})();
 </script>"""
+
+
+def _auth_flow_page(
+    title: str,
+    heading: str,
+    subtitle: str,
+    form_content: str,
+    notice: str = "",
+    error: str = "",
+) -> str:
+    notice_html = (
+        f'<p class="login-notice" role="status">{html.escape(notice)}</p>'
+        if notice else ""
+    )
+    error_html = (
+        f'<p class="login-error" role="alert">{html.escape(error)}</p>'
+        if error else ""
+    )
+    return (
+        _page_start(title, "login") +
+        '<main class="login-page" aria-labelledby="login-school-name">'
+        '<header class="login-brand">'
+        '<h1 id="login-school-name">St Dominic Savio\'s High School</h1>'
+        '<p class="login-motto"><span>Thorough</span></p></header>'
+        '<section class="login"><div class="login-card">'
+        f'<h2 id="login-heading">{html.escape(heading)}</h2>'
+        f'<p class="sub">{html.escape(subtitle)}</p>'
+        f'{notice_html}{error_html}{form_content}'
+        '<p class="login-secure"><span>Secure School Access</span></p>'
+        '</div></section></main>' + _page_end()
+    )
+
+
+def _recovery_email_form(csrf_token: str, email: str = "") -> str:
+    return (
+        '<form method="post" action="/forgot-password">'
+        f'<input type="hidden" name="recovery_csrf" value="{html.escape(csrf_token, quote=True)}">'
+        '<div class="login-field"><label for="recovery-email">Email address</label>'
+        '<input id="recovery-email" name="email" type="email" required '
+        'autocomplete="email" maxlength="254" '
+        f'value="{html.escape(email, quote=True)}"></div>'
+        '<button class="login-submit" type="submit">Send verification code</button>'
+        '</form><p class="auth-back"><a href="/login">Back to sign in</a></p>'
+    )
+
+
+def _recovery_otp_form(csrf_token: str, email: str) -> str:
+    escaped_email = html.escape(email, quote=True)
+    return (
+        '<form method="post" action="/password-reset/verify">'
+        f'<input type="hidden" name="recovery_csrf" value="{html.escape(csrf_token, quote=True)}">'
+        f'<input type="hidden" name="email" value="{escaped_email}">'
+        '<div class="login-field"><label for="reset-otp">6-digit verification code</label>'
+        '<input id="reset-otp" name="otp" type="text" required inputmode="numeric" '
+        'autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6"></div>'
+        '<button class="login-submit" type="submit">Verify code</button>'
+        '</form>'
+        '<form method="post" action="/forgot-password" class="resend-form">'
+        f'<input type="hidden" name="recovery_csrf" value="{html.escape(csrf_token, quote=True)}">'
+        f'<input type="hidden" name="email" value="{escaped_email}">'
+        '<button class="link-button" type="submit">Resend code</button></form>'
+        '<p class="auth-back"><a href="/login">Back to sign in</a></p>'
+    )
+
+
+def _new_password_form(csrf_token: str) -> str:
+    return (
+        '<form method="post" action="/reset-password">'
+        f'<input type="hidden" name="recovery_csrf" value="{html.escape(csrf_token, quote=True)}">'
+        '<div class="login-field"><label for="new-password">New password</label>'
+        '<input id="new-password" name="password" type="password" required '
+        'minlength="12" maxlength="128" autocomplete="new-password"></div>'
+        '<p class="login-field-hint">Use 12–128 characters with at least three of: '
+        'lowercase, uppercase, numbers, and symbols.</p>'
+        '<button class="login-submit" type="submit">Save new password</button>'
+        '</form>'
+    )
 
 
 def _page_start(title: str, active: str, user: sqlite3.Row | None = None) -> str:
@@ -739,6 +846,16 @@ button,.button{{background:linear-gradient(135deg,#467c5e,#245541);color:#fff;bo
 .login-submit:hover{{background:linear-gradient(135deg,#376e50,#173d2e);border-color:rgba(255,255,255,.78);box-shadow:0 10px 22px rgba(24,73,47,.2)}}
 .login-submit:active{{transform:translateY(1px)}}
 .login-submit:disabled{{opacity:.78;cursor:wait}}
+.forgot-password{{margin:-8px 0 15px;text-align:right;font-size:12px}}
+.forgot-password a,.auth-back a{{color:var(--green-dark);font-weight:650;text-decoration:underline;text-decoration-color:#c9a34b}}
+.login-divider{{display:flex;align-items:center;gap:12px;margin:17px 0;color:var(--muted);font-size:11px}}
+.login-divider::before,.login-divider::after{{content:"";height:1px;flex:1;background:rgba(77,102,81,.16)}}
+.login-google{{display:flex;align-items:center;justify-content:center;gap:11px;width:100%;min-height:48px;padding:10px 15px;border:1px solid rgba(93,112,96,.25);border-radius:13px;background:rgba(255,255,255,.72);color:#293a30;text-decoration:none;font-weight:650;box-shadow:0 5px 14px rgba(43,64,46,.06);transition:background var(--motion-fast),box-shadow var(--motion-fast),transform var(--motion-fast)}}
+.login-google:hover{{background:rgba(255,255,255,.94);box-shadow:0 8px 18px rgba(43,64,46,.1);transform:translateY(-1px)}}
+.login-google svg{{width:20px;height:20px;flex:none}}
+.login-notice{{margin:0 0 17px;padding:11px 13px;border:1px solid rgba(126,171,140,.48);border-radius:7px;background:rgba(232,243,231,.72);color:#234c38;font-size:13px}}
+.auth-back{{margin:18px 0 0;text-align:center;font-size:12px}}
+.resend-form{{margin-top:8px;text-align:center}}
 .login-spinner{{display:inline-block;width:15px;height:15px;margin-right:8px;vertical-align:-3px;border:2px solid #ffffff73;border-top-color:#fff;border-radius:50%;animation:login-spin .7s linear infinite}}
 .login-secure{{display:flex;align-items:center;justify-content:center;gap:8px;margin:22px 0 0;padding-top:17px;border-top:1px solid rgba(77,102,81,.16);color:var(--muted);font-size:12px;letter-spacing:.02em}}
 .login-secure svg{{width:15px;height:15px;fill:none;stroke:#9a7a31;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}}
@@ -4159,6 +4276,16 @@ class SchoolHandler(BaseHTTPRequestHandler):
             raise ValueError("invalid form size")
         return parse_qs(self.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=True)
 
+    def recovery_csrf_valid(self, form: dict[str, list[str]]) -> bool:
+        cookie = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+        csrf_cookie = cookie.get("school_recovery_csrf")
+        submitted = form.get("recovery_csrf", [""])[0]
+        return bool(
+            csrf_cookie
+            and submitted
+            and secrets.compare_digest(csrf_cookie.value, submitted)
+        )
+
     def user(self) -> sqlite3.Row | None:
         cookie = cookies.SimpleCookie(self.headers.get("Cookie", ""))
         morsel = cookie.get("school_session")
@@ -4211,6 +4338,149 @@ class SchoolHandler(BaseHTTPRequestHandler):
             return
         if path.path.startswith("/static/"):
             self.send_static(path.path)
+            return
+        if path.path == "/auth/google":
+            state = secrets.token_urlsafe(32)
+            try:
+                authorization = google_authorization_url(state)
+                now = datetime.now(timezone.utc)
+                with database_connection(self.database) as db:
+                    store_oauth_state(db, state, now)
+            except GoogleSignInError as error:
+                self.log_error("Google sign-in configuration or dependency failure")
+                self.send_html(
+                    _page_start("Google sign-in unavailable", "login") +
+                    _login_content(notice=str(error)) + _page_end(), 503,
+                )
+                return
+            secure_cookie = secure_cookie_suffix(self.connection)
+            self.redirect(
+                authorization,
+                [(
+                    "Set-Cookie",
+                    f"school_google_state={state}; HttpOnly; SameSite=Lax; "
+                    f"Path=/; Max-Age=600{secure_cookie}",
+                )],
+            )
+            return
+        if path.path == "/auth/google/callback":
+            query = parse_qs(path.query)
+            returned_state = query.get("state", [""])[0]
+            code = query.get("code", [""])[0]
+            cookie = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            state_cookie = cookie.get("school_google_state")
+            secure_cookie = secure_cookie_suffix(self.connection)
+            clear_state_cookie = (
+                "Set-Cookie",
+                "school_google_state=; HttpOnly; SameSite=Lax; "
+                f"Path=/; Max-Age=0{secure_cookie}",
+            )
+            try:
+                with database_connection(self.database) as db:
+                    state_valid = bool(
+                        state_cookie
+                        and consume_oauth_state(
+                            db, state_cookie.value, returned_state
+                        )
+                    )
+            except sqlite3.Error:
+                self.log_error("Database error validating Google OAuth state")
+                self.redirect("/login?google_error=1", [clear_state_cookie])
+                return
+            if not state_valid:
+                self.redirect("/login?google_error=1", [clear_state_cookie])
+                return
+            if query.get("error") or not code:
+                self.redirect("/login?google_error=1", [clear_state_cookie])
+                return
+            try:
+                id_token = exchange_authorization_code(code, returned_state)
+                claims = verify_google_id_token(id_token)
+                with database_connection(self.database) as db:
+                    account = existing_account_for_identity(db, claims)
+                    token = secrets.token_urlsafe(32)
+                    csrf = secrets.token_urlsafe(24)
+                    db.execute(
+                        "INSERT INTO app_sessions "
+                        "(session_hash,user_id,csrf_token,expires_at) "
+                        "VALUES (?,?,?,?)",
+                        (
+                            hashlib.sha256(token.encode()).hexdigest(),
+                            account["user_id"],
+                            csrf,
+                            (datetime.now(timezone.utc) + timedelta(hours=12)).isoformat(),
+                        ),
+                    )
+                self.redirect(
+                    "/",
+                    [
+                        (
+                            "Set-Cookie",
+                            f"school_session={token}; HttpOnly; SameSite=Lax; "
+                            f"Path=/; Max-Age=43200{secure_cookie}",
+                        ),
+                        clear_state_cookie,
+                    ],
+                )
+            except GoogleSignInError:
+                self.redirect("/login?google_error=1", [clear_state_cookie])
+            except sqlite3.Error:
+                self.log_error("Database error during Google sign-in")
+                self.redirect("/login?google_error=1", [clear_state_cookie])
+            return
+        if path.path == "/forgot-password":
+            if self.user():
+                self.redirect("/")
+                return
+            csrf = secrets.token_urlsafe(24)
+            secure_cookie = secure_cookie_suffix(self.connection)
+            self.send_html(
+                _auth_flow_page(
+                    "Forgot password",
+                    "Reset your password",
+                    "Enter the email address associated with your account.",
+                    _recovery_email_form(csrf),
+                ),
+                headers=[(
+                    "Set-Cookie",
+                    f"school_recovery_csrf={csrf}; HttpOnly; SameSite=Lax; "
+                    f"Path=/; Max-Age=1800{secure_cookie}",
+                )],
+            )
+            return
+        if path.path == "/reset-password":
+            cookie = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            reset_cookie = cookie.get("school_password_reset")
+            if not reset_cookie or not reset_token_is_valid(
+                self.database, reset_cookie.value
+            ):
+                self.redirect(
+                    "/forgot-password",
+                    [(
+                        "Set-Cookie",
+                        "school_password_reset=; HttpOnly; SameSite=Lax; "
+                        f"Path=/; Max-Age=0{secure_cookie_suffix(self.connection)}",
+                    )],
+                )
+                return
+            csrf_cookie = cookie.get("school_recovery_csrf")
+            csrf = csrf_cookie.value if csrf_cookie else secrets.token_urlsafe(24)
+            headers = []
+            if not csrf_cookie:
+                headers.append((
+                    "Set-Cookie",
+                    f"school_recovery_csrf={csrf}; HttpOnly; SameSite=Lax; "
+                    f"Path=/; Max-Age=1800{secure_cookie_suffix(self.connection)}",
+                ))
+            self.send_html(
+                _auth_flow_page(
+                    "Choose a new password",
+                    "Create a new password",
+                    "Choose a strong password that you have not used here before.",
+                    _new_password_form(csrf),
+                ),
+                headers=headers,
+            )
             return
         if path.path in {"/audit", "/backups", "/backups/download"}:
             user = self.user()
@@ -4455,9 +4725,16 @@ class SchoolHandler(BaseHTTPRequestHandler):
                 return
             login_csrf = secrets.token_urlsafe(24)
             secure_cookie = secure_cookie_suffix(self.connection)
+            login_query = parse_qs(path.query)
+            login_notice = (
+                "Your password was reset. Sign in with your new password."
+                if login_query.get("password_reset") == ["1"] else
+                "Google sign-in could not be completed. Try again or use your password."
+                if login_query.get("google_error") == ["1"] else ""
+            )
             self.send_html(
                 _page_start("Sign in", "login") +
-                _login_content(csrf_token=login_csrf) + _page_end(),
+                _login_content(csrf_token=login_csrf, notice=login_notice) + _page_end(),
                 headers=[(
                     "Set-Cookie",
                     f"school_login_csrf={login_csrf}; HttpOnly; SameSite=Lax; "
@@ -4594,6 +4871,152 @@ Type <strong>RESET DEMO DATA</strong> to confirm. Your demo login will be retain
             form = self.form()
         except ValueError:
             self.send_html("<main><h1>Request too large or invalid</h1></main>", 413)
+            return
+        if self.path == "/forgot-password":
+            if not self.recovery_csrf_valid(form):
+                self.send_html(
+                    _auth_flow_page(
+                        "Forgot password",
+                        "Reset your password",
+                        "Enter the email address associated with your account.",
+                        _recovery_email_form(""),
+                        error="Reload this page and try again.",
+                    ),
+                    403,
+                )
+                return
+            email = form.get("email", [""])[0].strip()
+            display_email = email[:254]
+            try:
+                request_password_reset(
+                    self.database, email, self.client_address[0]
+                )
+            except (PasswordResetError, EnrollmentError):
+                self.log_error("Password-reset request could not be completed")
+            except sqlite3.Error:
+                self.log_error("Database error processing password-reset request")
+            csrf = form.get("recovery_csrf", [""])[0]
+            self.send_html(
+                _auth_flow_page(
+                    "Verify your email",
+                    "Check your email",
+                    "If this address is associated with an account, a code has been "
+                    "sent. Enter it below.",
+                    _recovery_otp_form(csrf, display_email),
+                    notice=(
+                        "If this address is associated with an account, a code has "
+                        "been sent. It expires in 10 minutes."
+                    ),
+                ),
+            )
+            return
+        if self.path == "/password-reset/verify":
+            if not self.recovery_csrf_valid(form):
+                self.send_html(
+                    _auth_flow_page(
+                        "Verify your email",
+                        "Check your email",
+                        "If this address is associated with an account, a code has "
+                        "been sent. Enter it below.",
+                        _recovery_otp_form("", form.get("email", [""])[0][:254]),
+                        error="Reload this page and try again.",
+                    ),
+                    403,
+                )
+                return
+            email = form.get("email", [""])[0]
+            try:
+                reset_token = verify_password_reset_otp(
+                    self.database,
+                    email,
+                    form.get("otp", [""])[0],
+                    self.client_address[0],
+                )
+            except PasswordResetError:
+                self.log_error("Password-reset code verification could not be completed")
+                reset_token = None
+            except sqlite3.Error:
+                self.log_error("Database error verifying password-reset code")
+                reset_token = None
+            if reset_token:
+                secure_cookie = secure_cookie_suffix(self.connection)
+                self.redirect(
+                    "/reset-password",
+                    [(
+                        "Set-Cookie",
+                        f"school_password_reset={reset_token}; HttpOnly; "
+                        f"SameSite=Lax; Path=/; Max-Age=600{secure_cookie}",
+                    )],
+                )
+            else:
+                csrf = form.get("recovery_csrf", [""])[0]
+                self.send_html(
+                    _auth_flow_page(
+                        "Verify your email",
+                        "Check your email",
+                        "If this address is associated with an account, a code has "
+                        "been sent. Enter it below.",
+                        _recovery_otp_form(csrf, email[:254]),
+                        error="The code was not accepted or has expired.",
+                    ),
+                    400,
+                )
+            return
+        if self.path == "/reset-password":
+            if not self.recovery_csrf_valid(form):
+                self.send_html(
+                    _auth_flow_page(
+                        "Choose a new password",
+                        "Create a new password",
+                        "Choose a strong password that you have not used here before.",
+                        _new_password_form(""),
+                        error="Reload this page and try again.",
+                    ),
+                    403,
+                )
+                return
+            cookie = cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            reset_cookie = cookie.get("school_password_reset")
+            reset_token = reset_cookie.value if reset_cookie else ""
+            password = form.get("password", [""])[0]
+            strength_error = password_strength_error(password)
+            if strength_error:
+                self.send_html(
+                    _auth_flow_page(
+                        "Choose a new password",
+                        "Create a new password",
+                        "Choose a strong password that you have not used here before.",
+                        _new_password_form(form.get("recovery_csrf", [""])[0]),
+                        error=strength_error,
+                    ),
+                    400,
+                )
+                return
+            try:
+                completed = complete_password_reset(
+                    self.database, reset_token, password
+                )
+            except (PasswordResetError, sqlite3.Error):
+                self.log_error("Password-reset update could not be completed")
+                completed = False
+            if not completed:
+                self.redirect(
+                    "/forgot-password",
+                    [(
+                        "Set-Cookie",
+                        "school_password_reset=; HttpOnly; SameSite=Lax; "
+                        f"Path=/; Max-Age=0{secure_cookie_suffix(self.connection)}",
+                    )],
+                )
+                return
+            self.redirect(
+                "/login?password_reset=1",
+                [(
+                    "Set-Cookie",
+                    "school_password_reset=; HttpOnly; SameSite=Lax; "
+                    f"Path=/; Max-Age=0{secure_cookie_suffix(self.connection)}",
+                )],
+            )
             return
         if self.path == "/login":
             username = form.get("username", form.get("email", [""]))[0].strip().lower()

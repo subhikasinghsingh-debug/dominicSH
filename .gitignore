@@ -13,3 +13,4 @@ test-results.txt
 .vscode/
 .env
 .env.*
+!.env.example

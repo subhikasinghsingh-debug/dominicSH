@@ -261,7 +261,24 @@ class DirectorEmailEnrollmentTests(unittest.TestCase):
             ).fetchone()[:],
             ("existing-session", account[0], "existing-csrf"),
         )
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 2)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+        migrated_tables = {
+            row["name"] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        self.assertTrue({
+            "google_oauth_states",
+            "password_reset_otps",
+            "password_reset_tokens",
+            "password_reset_rate_limits",
+        }.issubset(migrated_tables))
+        migrated_indexes = {
+            row["name"] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            )
+        }
+        self.assertIn("idx_demo_users_email_lower", migrated_indexes)
         self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         db.close()
         self.assertEqual(len(list((legacy.parent / "backups").glob("*.sqlite3"))), 1)

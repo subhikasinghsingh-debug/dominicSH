@@ -85,13 +85,13 @@ def _smtp_password() -> str | None:
     )
 
 
-def send_enrollment_email(email: str, otp: str) -> None:
+def _send_email(email: str, subject: str, body: str, purpose: str) -> None:
     host = os.environ.get("SCHOOL_COMMAND_SMTP_HOST", "").strip()
     sender_config = os.environ.get("SCHOOL_COMMAND_SMTP_FROM", "").strip()
     if not host or not sender_config:
         raise EnrollmentError(
             "Configure SCHOOL_COMMAND_SMTP_HOST and SCHOOL_COMMAND_SMTP_FROM "
-            "before requesting an enrollment code."
+            f"before sending {purpose} email."
         )
     sender = _normalize_email(sender_config)
     try:
@@ -113,14 +113,10 @@ def send_enrollment_email(email: str, otp: str) -> None:
         )
 
     message = EmailMessage()
-    message["Subject"] = "SCHOOL COMMAND registered-email verification"
+    message["Subject"] = subject
     message["From"] = sender
     message["To"] = email
-    message.set_content(
-        "Your SCHOOL COMMAND Director-account verification code is "
-        f"{otp}.\n\nIt expires in 10 minutes. If you did not request this "
-        "code, you can ignore this message."
-    )
+    message.set_content(body)
 
     smtp: smtplib.SMTP | None = None
     try:
@@ -133,11 +129,33 @@ def send_enrollment_email(email: str, otp: str) -> None:
         smtp.send_message(message)
     except (OSError, smtplib.SMTPException):
         raise EnrollmentError(
-            "The verification email could not be sent; check the SMTP configuration."
+            f"The {purpose} email could not be sent; check the SMTP configuration."
         ) from None
     finally:
         if smtp is not None:
             smtp.close()
+
+
+def send_enrollment_email(email: str, otp: str) -> None:
+    _send_email(
+        email,
+        "SCHOOL COMMAND registered-email verification",
+        "Your SCHOOL COMMAND Director-account verification code is "
+        f"{otp}.\n\nIt expires in 10 minutes. If you did not request this "
+        "code, you can ignore this message.",
+        "verification",
+    )
+
+
+def send_password_reset_email(email: str, otp: str) -> None:
+    _send_email(
+        email,
+        "SCHOOL COMMAND password-reset code",
+        "Your SCHOOL COMMAND password-reset code is "
+        f"{otp}.\n\nIt expires in 10 minutes. If you did not request this "
+        "code, you can ignore this message.",
+        "password-reset",
+    )
 
 
 def request_director_email_enrollment(database: Path, email: str) -> None:

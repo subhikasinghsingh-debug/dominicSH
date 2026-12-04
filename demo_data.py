@@ -12,7 +12,7 @@ from pathlib import Path
 
 ACADEMIC_SESSION = "2026-27"
 PASSWORD_ITERATIONS = 310_000
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 GRADE_THRESHOLDS = ((90, "A+"), (80, "B"), (70, "C"), (60, "D"))
 DEMO_DATA_TABLES = (
     "employees", "buses", "class_sections", "students", "teacher_assignments",
@@ -246,6 +246,33 @@ CREATE TABLE IF NOT EXISTS app_sessions (
     csrf_token TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS google_oauth_states (
+    state_hash TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_reset_otps (
+    user_id TEXT PRIMARY KEY REFERENCES demo_users(user_id) ON DELETE CASCADE,
+    otp_digest TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    attempt_window_started_at TEXT NOT NULL,
+    last_sent_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES demo_users(user_id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS password_reset_rate_limits (
+    scope TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    window_started_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    PRIMARY KEY (scope, key_hash)
+);
 CREATE TABLE IF NOT EXISTS director_email_enrollment_challenges (
     user_id TEXT PRIMARY KEY REFERENCES demo_users(user_id) ON DELETE CASCADE,
     otp_digest TEXT NOT NULL,
@@ -265,6 +292,14 @@ CREATE TABLE IF NOT EXISTS audit_events (
 CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance(attendance_date);
 CREATE INDEX IF NOT EXISTS idx_students_section ON students(section_id);
 CREATE INDEX IF NOT EXISTS idx_issues_status ON technical_issues(status);
+CREATE INDEX IF NOT EXISTS idx_google_oauth_states_expires
+    ON google_oauth_states(expires_at);
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user
+    ON password_reset_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_expires
+    ON password_reset_tokens(expires_at);
+CREATE INDEX IF NOT EXISTS idx_password_reset_rate_limits_window
+    ON password_reset_rate_limits(window_started_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_employee_email_scope ON employees(email,is_demo);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bus_number_scope ON buses(bus_number,is_demo);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bus_registration_scope ON buses(registration_number,is_demo);
@@ -510,6 +545,10 @@ def _ensure_email_enrollment_schema(db: sqlite3.Connection) -> None:
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_demo_users_registered_email "
         "ON demo_users(lower(registered_email)) "
         "WHERE registered_email IS NOT NULL"
+    )
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS idx_demo_users_email_lower "
+        "ON demo_users(lower(email))"
     )
     db.executescript(
         "CREATE TRIGGER IF NOT EXISTS prevent_registered_email_login_collision_insert "
@@ -921,6 +960,7 @@ def reset_demo(db: sqlite3.Connection, today: date | None = None) -> list[dict[s
     _backup_before_schema_upgrade(db)
     db.executescript(SCHEMA)
     _ensure_access_schema(db)
+    _ensure_email_enrollment_schema(db)
     db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     db.commit()
     db.execute("BEGIN")

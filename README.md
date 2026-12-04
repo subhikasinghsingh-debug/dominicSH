@@ -1,14 +1,15 @@
 # SCHOOL COMMAND demo
 
-A self-contained, local-first school administration demonstration. It uses
-Python's standard library and SQLite; no cloud account, dependency installation,
-or real school data is required.
+A local-first school administration demonstration using Python, SQLite, and the
+official Google authentication libraries for optional Google sign-in. No real
+school data is required.
 
 ## Setup and run
 
 Requires Python 3.10 or later.
 
 ```sh
+python -m pip install -r requirements.txt
 python app.py setup
 python app.py
 ```
@@ -34,6 +35,46 @@ to keep it as-is. Usernames must be 3–64 letters, numbers, dots, underscores, 
 salted PBKDF2 hashes, never as plain text. This page is available only to Directors
 and Principals and requires a valid signed-in session and CSRF token.
 
+### Google sign-in
+
+Google sign-in is optional and uses the Google OAuth 2.0 authorization-code flow,
+the official `google-auth` and `google-auth-oauthlib` packages, server-validated
+OAuth state, and Google's signed ID-token verification. It only signs in an
+existing SCHOOL COMMAND account when the token's email is verified and matches that
+account's login email or separately verified registered email. It never creates an
+account or changes its role.
+Existing email/username and password sign-in remains available.
+
+Create a **Web application** OAuth client in Google Cloud Console and register the
+exact callback URL as an authorized redirect URI:
+
+```text
+https://your-school.example/auth/google/callback
+```
+
+Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` in the
+deployment environment. For local development, use a localhost redirect URI and
+the exact same URI in Google Cloud Console. `.env.example` lists the required
+configuration names; keep actual client secrets out of the repository and logs.
+
+### Password reset
+
+The login page's **Forgot Password?** link sends a randomly generated six-digit OTP
+to the email address of an existing account through the configured SMTP service.
+Only a keyed HMAC digest is stored in SQLite. Codes expire after 10 minutes, allow
+at most five verification attempts, and can be resent no more than once per minute.
+Requests are also limited per email and client address. Responses do not disclose
+whether an account exists. A successful reset requires a 12–128 character password
+using at least three of lowercase letters, uppercase letters, numbers, and symbols;
+the existing PBKDF2 password-hashing method is used and all of that account's
+sessions are invalidated.
+
+Configure `SCHOOL_COMMAND_PASSWORD_RESET_HMAC_KEY_FILE` with a protected secret
+file containing a random key of at least 32 characters, or set
+`SCHOOL_COMMAND_PASSWORD_RESET_HMAC_KEY` through the deployment secret manager.
+Password reset uses the existing `SCHOOL_COMMAND_SMTP_*` settings documented below.
+No password is sent by email.
+
 ### Verified Director email enrollment
 
 The additive schema migration adds `registered_email` and its verification timestamp
@@ -52,8 +93,8 @@ The enrollment command saves the address as pending and sends a 6-digit OTP. It 
 marks the address verified from configuration or command input alone. Enter the OTP
 only at the hidden prompt from the second command; codes expire after 10 minutes and
 are limited to five attempts. A unique database index and an account-collision check
-prevent associating the address with another account. This process does not change
-login credentials, implement Google sign-in, or provide password reset.
+prevent associating the address with another account. This enrollment process does
+not change login credentials or grant sign-in access on its own.
 
 Configure these deployment variables before requesting the OTP:
 
@@ -87,8 +128,9 @@ banner, demo rows are marked as demo, and bus coordinates are labeled simulated.
 
 ## Container deployment
 
-The application is designed to run in an OCI-compatible container. It uses only the
-Python standard library, binds to `0.0.0.0`, reads `PORT` (default `8000`), and serves
+The application is designed to run in an OCI-compatible container. Its web server
+and database use the Python standard library; Google sign-in uses the declared
+Google authentication dependencies. It binds to `0.0.0.0`, reads `PORT` (default `8000`), and serves
 `GET /health` for platform health checks.
 
 ```sh
@@ -366,6 +408,13 @@ restoring an older snapshot also rolls back changes made after that snapshot.
    - `COOKIE_SECURE=true`
    - `SCHOOL_COMMAND_DEMO_PASSWORD` to a unique secret of 12–128 characters,
      entered using Render's secret environment-variable field.
+   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI` from
+     the registered Google OAuth web client.
+   - `SCHOOL_COMMAND_PASSWORD_RESET_HMAC_KEY` with a random value of at least
+     32 characters, stored as a secret.
+   - `SCHOOL_COMMAND_SMTP_HOST`, `SCHOOL_COMMAND_SMTP_FROM`, and optionally
+     `SCHOOL_COMMAND_SMTP_PORT`, `SCHOOL_COMMAND_SMTP_USERNAME`, and
+     `SCHOOL_COMMAND_SMTP_PASSWORD` for password-reset and enrollment messages.
    The Docker image sets `HOST=0.0.0.0`; Render supplies `PORT`, which the app
    reads at startup. Do not hard-code a port.
 5. Deploy and wait for `/health` to pass. Use the HTTPS service URL to open the
@@ -375,8 +424,10 @@ The app initializes and seeds the database only when it is empty; it does not
 reset an existing database on deploy or restart. Keep the disk attached when
 replacing or redeploying the service. To update demo credentials later, use the
 documented `set-demo-password` command; it creates and validates a backup first.
-The deployment uses normal username/password sign-in and the existing demo
-password recovery command. Demo credentials are not printed in production logs.
+The deployment supports both existing username/password and configured Google
+sign-in, plus user password reset by verified email. The documented
+`set-demo-password` command remains the operator recovery path for demo accounts.
+Demo credentials are not printed in production logs.
 
 ## Installing the PWA
 

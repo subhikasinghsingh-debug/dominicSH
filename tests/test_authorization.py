@@ -13,7 +13,9 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener,
+)
 
 import app
 from app import NAV_ITEMS, SchoolHandler
@@ -171,6 +173,9 @@ class AuthorizationTests(unittest.TestCase):
         self.assertIn('identifier.type = identifierValue.includes("@") ? "email" : "text";', page)
         self.assertIn("Use your email address or configured username.", page)
         self.assertIn("Secure School Access", page)
+        self.assertIn('href="/forgot-password">Forgot Password?</a>', page)
+        self.assertIn('href="/auth/google" aria-label="Continue with Google"', page)
+        self.assertIn("Continue with Google", page)
         self.assertNotIn("School Management Portal", page)
 
         invalid_login = urlencode({
@@ -211,6 +216,90 @@ class AuthorizationTests(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(response.geturl(), self.base_url + "/")
         self.assertIn("<h1>School overview</h1>", response.read().decode())
+
+    def test_password_reset_request_is_generic_for_known_and_unknown_emails(self):
+        reset_key = "password-reset-test-secret-key-at-least-32-bytes"
+        responses = []
+        with (
+            patch.dict(
+                os.environ,
+                {"SCHOOL_COMMAND_PASSWORD_RESET_HMAC_KEY": reset_key},
+                clear=True,
+            ),
+            patch(
+                "password_reset.send_password_reset_email",
+                side_effect=lambda email, otp: None,
+            ) as send_email,
+        ):
+            for email in (
+                self.credentials["Director"]["email"],
+                "not-an-account@example.test",
+            ):
+                opener = build_opener(
+                    ProxyHandler({}), HTTPCookieProcessor(CookieJar())
+                )
+                page = opener.open(self.base_url + "/forgot-password", timeout=10).read().decode()
+                csrf = re.search(
+                    r'name="recovery_csrf" value="([^"]+)"', page
+                ).group(1)
+                response = opener.open(
+                    Request(
+                        self.base_url + "/forgot-password",
+                        data=urlencode({
+                            "email": email,
+                            "recovery_csrf": csrf,
+                        }).encode(),
+                    ),
+                    timeout=10,
+                )
+                self.assertEqual(response.status, 200)
+                responses.append(response.read().decode())
+
+        message = "If this address is associated with an account, a code has been sent."
+        self.assertIn(message, responses[0])
+        self.assertIn(message, responses[1])
+        self.assertEqual(send_email.call_count, 1)
+
+    def test_google_callback_creates_session_for_matching_existing_account(self):
+        class NoRedirect(HTTPRedirectHandler):
+            def redirect_request(self, request, file, code, message, headers, new_url):
+                return None
+
+        opener = build_opener(
+            ProxyHandler({}), HTTPCookieProcessor(CookieJar()), NoRedirect()
+        )
+        with (
+            patch("app.google_authorization_url", return_value="https://accounts.google.test/"),
+            patch("app.exchange_authorization_code", return_value="verified-id-token"),
+            patch(
+                "app.verify_google_id_token",
+                return_value={
+                    "email": self.credentials["Director"]["email"],
+                    "email_verified": True,
+                    "sub": "google-user-for-director",
+                },
+            ),
+        ):
+            with self.assertRaises(HTTPError) as start:
+                opener.open(self.base_url + "/auth/google", timeout=10)
+            self.assertEqual(start.exception.code, 303)
+            callback_state = re.search(
+                r"school_google_state=([^;]+)",
+                "\n".join(start.exception.headers.get_all("Set-Cookie", [])),
+            ).group(1)
+            callback_url = (
+                self.base_url + "/auth/google/callback?" +
+                urlencode({"state": callback_state, "code": "authorization-code"})
+            )
+            with self.assertRaises(HTTPError) as callback:
+                opener.open(callback_url, timeout=10)
+            self.assertEqual(callback.exception.code, 303)
+            self.assertIn("HttpOnly", "\n".join(
+                callback.exception.headers.get_all("Set-Cookie", [])
+            ))
+            dashboard = opener.open(self.base_url + "/", timeout=10).read().decode()
+            self.assertIn("<h1>School overview</h1>", dashboard)
+            self.assertIn("Director", dashboard)
 
     def test_login_requires_csrf_token_and_throttles_repeated_failures(self):
         anonymous = build_opener(

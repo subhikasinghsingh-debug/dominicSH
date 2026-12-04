@@ -11,7 +11,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN python -m pip install --disable-pip-version-check --no-cache-dir -r requirements.txt
 
-COPY app.py demo_data.py email_enrollment.py ./
+COPY app.py demo_data.py email_enrollment.py google_signin.py password_reset.py ./
 COPY static ./static
 
 RUN mkdir -p /data && chmod 700 /data

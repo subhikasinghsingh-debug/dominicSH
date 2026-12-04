@@ -1,1 +1,2 @@
-# SCHOOL COMMAND uses only the Python standard library.
+google-auth>=2.0,<3.0
+google-auth-oauthlib>=1.2,<2.0

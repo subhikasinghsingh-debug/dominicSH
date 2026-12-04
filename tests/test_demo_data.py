@@ -442,7 +442,7 @@ class DemoDataTests(unittest.TestCase):
         finally:
             backup.close()
         self.assertEqual(
-            self.db.execute("PRAGMA user_version").fetchone()[0], 2,
+            self.db.execute("PRAGMA user_version").fetchone()[0], 3,
         )
 
     def test_direct_seed_backs_up_before_schema_upgrade(self):
@@ -472,7 +472,7 @@ class DemoDataTests(unittest.TestCase):
         finally:
             backup.close()
         self.assertEqual(
-            self.db.execute("PRAGMA user_version").fetchone()[0], 2,
+            self.db.execute("PRAGMA user_version").fetchone()[0], 3,
         )
 
 
